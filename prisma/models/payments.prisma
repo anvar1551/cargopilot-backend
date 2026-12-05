@@ -103,6 +103,9 @@ model PaymentProviderConfig {
 model PaymentIntent {
   reservationTenantId String? @db.Uuid
   reservationInvoiceId String? @db.Uuid
+  reservationIssuanceReceiptId String? @db.Uuid
+  reservationIssuanceReceipt InvoiceIssuanceReceipt? @relation(fields: [reservationIssuanceReceiptId, reservationTenantId, companyId, reservationLegalEntityId, orderId, reservationInvoiceId], references: [id, tenantId, companyId, legalEntityId, orderId, invoiceId], onDelete: Restrict, onUpdate: Restrict, map: "PaymentReservation_issuance_receipt_fk")
+  @@index([reservationIssuanceReceiptId], map: "PaymentReservation_issuance_receipt_idx")
   reservationLegalEntityId String? @db.Uuid
   reservationAcceptedAt DateTime?
   reservationIssuedAt DateTime?
@@ -224,6 +227,7 @@ model PaymentWebhookEvent {
   @@unique([provider, environment, idempotencyKey], map: "uniq_webhook_provider_env_idempotency")
   @@index([provider, receivedAt])
   @@index([companyId, processStatus])
+  @@index([paymentIntentId, processStatus], map: "PaymentWebhookEvent_intent_status_idx")
 }
 
 model PaymentLedgerEntry {

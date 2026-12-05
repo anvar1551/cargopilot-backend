@@ -6,6 +6,7 @@ import { hasCompanyScope, requireTenantBoundOrderCompanyAuthority } from "../../
 import { CreatePaymentIntentInput, toCanonicalStatus } from "../domain/contracts";
 import type { PaymentProviderAdapter, ResolvedProviderConfig } from "../infrastructure/providers/providerAdapter";
 import { createPaymentIntentSchema } from "../shared/validation";
+import { findPaymentIssuanceReceipt, PAYMENT_RECONCILIATION_REQUIRED } from "./payment-issuance-binding";
 
 type Dependencies = {
   db: PrismaClient;
@@ -39,7 +40,7 @@ export function invoiceMinorUnits(amount: Prisma.Decimal, currency: string): big
   return BigInt(minor.toFixed(0));
 }
 
-export function invoicePaymentAuthorityDigest(input: { companyId: string; orderId: string; invoiceId: string; legalEntityId: string; amountMinor: bigint; currency: string; issuedAt: Date }) {
+export function invoicePaymentAuthorityDigest(input: { companyId: string; orderId: string; invoiceId: string; legalEntityId: string; issuanceReceiptId: string; amountMinor: bigint; currency: string; issuedAt: Date }) {
   return digest({ ...input, amountMinor: input.amountMinor.toString(), issuedAt: input.issuedAt.toISOString() });
 }
 
@@ -82,6 +83,10 @@ export async function createAuthorizedPayment(
     }
     const legalEntity = await tx.financeLegalEntity.findUnique({ where: { companyId }, select: { id: true, tenantId: true, companyId: true, isActive: true } });
     if (!legalEntity?.isActive || legalEntity.tenantId !== membership.tenantId || legalEntity.companyId !== companyId) throw authorityError("Active order legal entity required", 409);
+    const issuance = await findPaymentIssuanceReceipt(tx, invoice, legalEntity.id);
+    if (!issuance) throw Object.assign(authorityError("Exact invoice issuance receipt required", 409), {
+      code: "PAYMENT_ISSUANCE_RECEIPT_REQUIRED",
+    });
     const currency = invoice.currency;
     const amountMinor = invoiceMinorUnits(invoice.amount, currency);
     if ((input.amountMinor !== undefined && input.amountMinor !== amountMinor) ||
@@ -90,7 +95,7 @@ export async function createAuthorizedPayment(
       throw authorityError("Order is not eligible for online payment", 409);
     }
     const authorityDigest = invoicePaymentAuthorityDigest({ companyId, orderId: order.id, invoiceId: invoice.id,
-      legalEntityId: legalEntity.id, amountMinor, currency, issuedAt: invoice.issuedAt });
+      legalEntityId: legalEntity.id, issuanceReceiptId: issuance.id, amountMinor, currency, issuedAt: invoice.issuedAt });
     const existing = await tx.paymentIntent.findUnique({ where: { companyId_idempotencyKey: { companyId, idempotencyKey: input.idempotencyKey } } });
     if (existing) {
       if (!existing.reservationAcceptedAt || existing.provider !== "STRIPE" || order.serviceCharge !== 0 || order._count.cashCollections !== 0) {
@@ -104,11 +109,17 @@ export async function createAuthorizedPayment(
       }, select: { id: true } });
       const binding = existing.metadataJson as Record<string, unknown> | null;
       if (!currentConfig || existing.orderId !== order.id || existing.companyId !== companyId || existing.amountMinor !== amountMinor || existing.currency !== currency ||
-          existing.reservationTenantId !== membership.tenantId || existing.reservationInvoiceId !== invoice.id ||
+          existing.reservationTenantId !== membership.tenantId || existing.reservationInvoiceId !== invoice.id || existing.reservationIssuanceReceiptId !== issuance.id ||
           existing.reservationLegalEntityId !== legalEntity.id || existing.reservationIssuedAt?.getTime() !== invoice.issuedAt.getTime() ||
           existing.reservationRequestHash !== requestDigest || existing.reservationAuthorityHash !== authorityDigest ||
           binding?.phase0bRequestDigest !== requestDigest || binding?.phase0bAuthorityDigest !== authorityDigest) {
         throw authorityError("Idempotency key conflicts with the existing payment request", 409);
+      }
+      if (await tx.paymentWebhookEvent.findFirst({ where: {
+        paymentIntentId: existing.id, companyId, signatureValid: true, processStatus: "FAILED",
+        errorMessage: PAYMENT_RECONCILIATION_REQUIRED,
+      }, select: { id: true } })) {
+        throw Object.assign(authorityError("Existing payment requires reconciliation", 409), { code: PAYMENT_RECONCILIATION_REQUIRED });
       }
       return { intent: existing, config: null };
     }
@@ -142,7 +153,7 @@ export async function createAuthorizedPayment(
       orderId: order.id, companyId, provider, providerConfigId: config.id, environment,
       amountMinor, currency, status: "PENDING", idempotencyKey: input.idempotencyKey,
       reservationTenantId: membership.tenantId, reservationInvoiceId: invoice.id, reservationLegalEntityId: legalEntity.id,
-      reservationAcceptedAt: new Date(), reservationIssuedAt: invoice.issuedAt,
+      reservationIssuanceReceiptId: issuance.id, reservationAcceptedAt: new Date(), reservationIssuedAt: invoice.issuedAt,
       reservationRequestHash: requestDigest, reservationAuthorityHash: authorityDigest,
       metadataJson: { phase0bRequestDigest: requestDigest, phase0bAuthorityDigest: authorityDigest, invoiceId: invoice.id, legalEntityId: legalEntity.id },
     } });

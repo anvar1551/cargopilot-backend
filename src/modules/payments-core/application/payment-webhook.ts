@@ -2,9 +2,10 @@ import { createHash } from "crypto";
 import { Prisma, PrismaClient, PaymentProvider } from "@prisma/client";
 import type { PaymentProviderAdapter, ResolvedProviderConfig } from "../infrastructure/providers/providerAdapter";
 import { authorityError } from "../../orders-core/domain/creation-authority";
-import { invoiceMinorUnits, invoicePaymentAuthorityDigest } from "./payment-creation";
+import { invoicePaymentAuthorityDigest } from "./payment-creation";
 import { paymentWebhookMetadata } from "../../../utils/webhookMetadata";
 import { withPaymentCallbackAdmission } from "./callback-admission";
+import { findPaymentIssuanceReceipt, PAYMENT_RECONCILIATION_REQUIRED } from "./payment-issuance-binding";
 
 type Dependencies = { db: PrismaClient | (() => PrismaClient); adapter: (provider: PaymentProvider) => PaymentProviderAdapter;
   resolve: (config: Prisma.PaymentProviderConfigGetPayload<{}>) => ResolvedProviderConfig };
@@ -15,31 +16,47 @@ function boundedId(value: unknown): value is string { return typeof value === "s
 function minor(value: unknown) { if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) reject("PAYMENT_MONETARY_PROOF_REQUIRED"); return BigInt(value); }
 const sourceSelect = { id: true, companyId: true, orderId: true, provider: true, environment: true, providerConfigId: true,
   providerInvoiceId: true, providerPaymentId: true, amountMinor: true, currency: true, status: true, metadataJson: true,
-  reservationTenantId: true, reservationInvoiceId: true, reservationLegalEntityId: true, reservationAcceptedAt: true,
+  reservationTenantId: true, reservationInvoiceId: true, reservationIssuanceReceiptId: true, reservationLegalEntityId: true, reservationAcceptedAt: true,
   reservationIssuedAt: true, reservationRequestHash: true, reservationAuthorityHash: true,
   providerConfig: true } satisfies Prisma.PaymentIntentSelect;
 type Source = Prisma.PaymentIntentGetPayload<{ select: typeof sourceSelect }>;
 
-async function authority(db: Prisma.TransactionClient | PrismaClient, intent: Source) {
+async function paymentOwner(db: Prisma.TransactionClient | PrismaClient, intent: Source) {
   const config = intent.providerConfig;
   if (!config.isEnabled || config.id !== intent.providerConfigId || config.companyId !== intent.companyId || config.provider !== intent.provider || config.environment !== intent.environment) reject("PAYMENT_PROVIDER_BINDING_REQUIRED");
   const company = await db.organization.findFirst({ where: { id: intent.companyId, type: "company", isActive: true, tenantId: { not: null }, tenant: { is: { status: "active" } } }, select: { tenantId: true } });
   if (!company?.tenantId) reject("PAYMENT_OWNER_REQUIRED");
-  const order = await db.order.findFirst({ where: { id: intent.orderId, ownerOrgId: intent.companyId, tenantId: company.tenantId },
+  return company.tenantId;
+}
+
+async function paymentContext(db: Prisma.TransactionClient, intent: Source, tenantId: string) {
+  const order = await db.order.findFirst({ where: { id: intent.orderId, ownerOrgId: intent.companyId, tenantId },
     select: { id: true, tenantId: true, ownerOrgId: true, customerEntityId: true, status: true, paymentType: true, paymentState: true, serviceCharge: true, _count: { select: { cashCollections: true } } } });
   const invoice = await db.invoice.findUnique({ where: { orderId: intent.orderId } });
   const entity = await db.financeLegalEntity.findUnique({ where: { companyId: intent.companyId }, select: { id: true, tenantId: true, companyId: true, isActive: true } });
-  if (!order || !invoice || !entity?.isActive || entity.tenantId !== company.tenantId || invoice.tenantId !== company.tenantId ||
-    invoice.companyId !== intent.companyId || invoice.orderId !== order.id || invoice.customerEntityId !== order.customerEntityId ||
-    !invoice.issuedAt || !invoice.issuedByUserId || !["issued", "paid"].includes(invoice.status) || !["CARD", "TRANSFER"].includes(order.paymentType ?? "") ||
-    ["cancelled", "returned"].includes(order.status)) reject("PAYMENT_SOURCE_BINDING_REQUIRED");
-  const amount = invoiceMinorUnits(invoice.amount, invoice.currency), metadata = record(intent.metadataJson);
-  if (!intent.reservationAcceptedAt || intent.reservationTenantId !== company.tenantId || intent.reservationInvoiceId !== invoice.id ||
+  if (!order) reject("PAYMENT_SOURCE_BINDING_REQUIRED");
+  return { order, invoice, entity, tenantId };
+}
+
+async function issuanceMismatch(
+  tx: Prisma.TransactionClient, intent: Source, context: Awaited<ReturnType<typeof paymentContext>>,
+) {
+  const { order, invoice, entity, tenantId } = context;
+  if (!intent.reservationIssuanceReceiptId || !invoice || !entity?.isActive || entity.tenantId !== tenantId ||
+      entity.companyId !== intent.companyId || invoice.tenantId !== tenantId || invoice.companyId !== intent.companyId ||
+      invoice.orderId !== order.id || invoice.customerEntityId !== order.customerEntityId ||
+      !invoice.issuedAt || !invoice.issuedByUserId || !["issued", "paid"].includes(invoice.status)) return true;
+  const issuance = await findPaymentIssuanceReceipt(tx, invoice, entity.id, intent.reservationIssuanceReceiptId);
+  if (!issuance) return true;
+  const metadata = record(intent.metadataJson);
+  return !intent.reservationAcceptedAt || intent.reservationTenantId !== tenantId || intent.reservationInvoiceId !== invoice.id ||
     intent.reservationLegalEntityId !== entity.id || intent.reservationIssuedAt?.getTime() !== invoice.issuedAt.getTime() ||
     !/^[a-f0-9]{64}$/.test(intent.reservationRequestHash ?? "") || intent.reservationAuthorityHash !== metadata.phase0bAuthorityDigest ||
-    amount !== intent.amountMinor || invoice.currency !== intent.currency || metadata.invoiceId !== invoice.id || metadata.legalEntityId !== entity.id ||
-    metadata.phase0bAuthorityDigest !== invoicePaymentAuthorityDigest({ companyId: intent.companyId, orderId: order.id, invoiceId: invoice.id, legalEntityId: entity.id, amountMinor: amount, currency: invoice.currency, issuedAt: invoice.issuedAt })) reject("PAYMENT_INVOICE_AUTHORITY_REQUIRED");
-  return { order, invoice, entity, tenantId: company.tenantId };
+    !invoice.amount.mul(100).eq(intent.amountMinor.toString()) || invoice.currency !== intent.currency ||
+    metadata.invoiceId !== invoice.id || metadata.legalEntityId !== entity.id ||
+    metadata.phase0bAuthorityDigest !== invoicePaymentAuthorityDigest({ companyId: intent.companyId, orderId: order.id,
+      invoiceId: invoice.id, legalEntityId: entity.id, issuanceReceiptId: issuance.id, amountMinor: intent.amountMinor,
+      currency: invoice.currency, issuedAt: invoice.issuedAt });
 }
 
 /** A verified event is evidence, never generic service authorization. Only supported exact Stripe confirmations execute. */
@@ -65,13 +82,13 @@ async function applyPaymentWebhook(input: Input, deps: Dependencies & { db: Pris
   const session = typeof parsed.type === "string" && parsed.type.startsWith("checkout.session.");
   const payment = typeof parsed.type === "string" && parsed.type.startsWith("payment_intent.");
   if ((!session && !payment) || !boundedId(object.id)) reject("PAYMENT_BOOKING_REQUIRED");
-  const { candidate, initial } = await deps.db.$transaction(async tx => {
+  const { candidate, tenantId } = await deps.db.$transaction(async tx => {
     await tx.$executeRaw`SET TRANSACTION READ ONLY`;
     await tx.$executeRaw`SET LOCAL statement_timeout = '3s'`;
     await tx.$executeRaw`SET LOCAL lock_timeout = '1s'`;
     const candidates = await tx.paymentIntent.findMany({ where: { provider: "STRIPE", ...(session ? { providerInvoiceId: object.id } : { providerPaymentId: object.id }) }, take: 2, select: sourceSelect });
     if (candidates.length !== 1) reject("PAYMENT_BOOKING_AMBIGUOUS");
-    return { candidate: candidates[0], initial: await authority(tx, candidates[0]) };
+    return { candidate: candidates[0], tenantId: await paymentOwner(tx, candidates[0]) };
   }, { maxWait: 2000, timeout: 5000 });
   const configVersion = createHash("sha256").update(JSON.stringify(candidate.providerConfig)).digest("hex");
   const verified = await deps.adapter("STRIPE").verifyWebhook({ provider: "STRIPE", environment: candidate.environment,
@@ -84,17 +101,20 @@ async function applyPaymentWebhook(input: Input, deps: Dependencies & { db: Pris
   if (candidate.providerConfig.accountId && event.account !== candidate.providerConfig.accountId) reject("PAYMENT_PROVIDER_ACCOUNT_CONFLICT");
   if (!candidate.providerConfig.accountId && event.account !== undefined) reject("PAYMENT_PROVIDER_ACCOUNT_CONFLICT");
   let amount: bigint, providerPaymentId: string;
+  let requestedAmount: bigint | undefined;
   if (["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event.type)) {
     if (value.payment_status !== "paid" || value.status !== "complete" || !boundedId(value.payment_intent)) reject("PAYMENT_MONETARY_PROOF_REQUIRED");
     amount = minor(value.amount_total); providerPaymentId = value.payment_intent;
   } else if (event.type === "payment_intent.succeeded") {
     if (value.status !== "succeeded") reject("PAYMENT_MONETARY_PROOF_REQUIRED");
-    amount = minor(value.amount); if (minor(value.amount_received) !== amount) reject("PAYMENT_MONETARY_PROOF_REQUIRED"); providerPaymentId = value.id;
+    requestedAmount = minor(value.amount);
+    amount = minor(value.amount_received);
+    providerPaymentId = value.id;
   } else reject("PAYMENT_TRANSITION_UNSUPPORTED");
   if (typeof value.currency !== "string" || !/^[a-zA-Z]{3}$/.test(value.currency)) reject("PAYMENT_MONETARY_PROOF_REQUIRED");
   const currency = value.currency.toUpperCase();
-  if (amount !== candidate.amountMinor || currency !== candidate.currency || (candidate.providerPaymentId && candidate.providerPaymentId !== providerPaymentId)) reject("PAYMENT_MONETARY_PROOF_CONFLICT");
-  const proof = { eventId: event.id, type: event.type, bookingId: value.id, providerPaymentId, amountMinor: amount.toString(), currency, environment: candidate.environment };
+  const proof = { eventId: event.id, type: event.type, bookingId: value.id, providerPaymentId, amountMinor: amount.toString(), currency, environment: candidate.environment,
+    ...(requestedAmount !== undefined && requestedAmount !== amount ? { requestedAmountMinor: requestedAmount.toString() } : {}) };
   const fingerprint = createHash("sha256").update(JSON.stringify(proof)).digest("hex");
   const key = `${candidate.providerConfigId}:${event.id}`;
   const outcome = await deps.db.$transaction(async tx => {
@@ -104,21 +124,45 @@ async function applyPaymentWebhook(input: Input, deps: Dependencies & { db: Pris
     await tx.$queryRaw`SELECT id FROM "PaymentIntent" WHERE id=${candidate.id}::uuid FOR UPDATE`;
     await tx.$queryRaw`SELECT id FROM "PaymentProviderConfig" WHERE id=${candidate.providerConfigId}::uuid FOR SHARE`;
     await tx.$queryRaw`SELECT id FROM "Invoice" WHERE "orderId"=${candidate.orderId}::uuid FOR SHARE`;
-    await tx.$queryRaw`SELECT id FROM "Tenant" WHERE id=${initial.tenantId}::uuid FOR SHARE`;
+    await tx.$queryRaw`SELECT id FROM "Tenant" WHERE id=${tenantId}::uuid FOR SHARE`;
     await tx.$queryRaw`SELECT id FROM "Organization" WHERE id=${candidate.companyId}::uuid FOR SHARE`;
     await tx.$queryRaw`SELECT id FROM "FinanceLegalEntity" WHERE "companyId"=${candidate.companyId}::uuid FOR SHARE`;
     const current = await tx.paymentIntent.findUnique({ where: { id: candidate.id }, select: sourceSelect });
     if (!current || current.orderId !== candidate.orderId || current.companyId !== candidate.companyId || current.provider !== "STRIPE" || current.environment !== candidate.environment || current.providerConfigId !== candidate.providerConfigId ||
       createHash("sha256").update(JSON.stringify(current.providerConfig)).digest("hex") !== configVersion) reject("PAYMENT_CURRENT_BINDING_CONFLICT");
-    const context = await authority(tx, current);
-    if (current.amountMinor !== amount || current.currency !== currency || (current.providerPaymentId && current.providerPaymentId !== providerPaymentId) ||
-      (session ? current.providerInvoiceId !== value.id : current.providerPaymentId !== value.id)) reject("PAYMENT_CURRENT_BINDING_CONFLICT");
+    if (await paymentOwner(tx, current) !== tenantId ||
+        (session ? current.providerInvoiceId !== value.id : current.providerPaymentId !== value.id)) reject("PAYMENT_CURRENT_BINDING_CONFLICT");
+    const context = await paymentContext(tx, current, tenantId);
     const where = { provider_environment_idempotencyKey: { provider: current.provider, environment: current.environment, idempotencyKey: key } };
     const existing = await tx.paymentWebhookEvent.findUnique({ where });
     if (existing) {
-      if (existing.paymentIntentId !== current.id || existing.companyId !== current.companyId || !existing.signatureValid || existing.processStatus !== "PROCESSED" || record(existing.payloadJson).fingerprint !== fingerprint) reject("PAYMENT_EVENT_ID_CONFLICT");
-      return { duplicate: true, eventId: existing.id };
+      const reconciliation = existing.processStatus === "FAILED" && existing.errorMessage === PAYMENT_RECONCILIATION_REQUIRED;
+      if (existing.paymentIntentId !== current.id || existing.companyId !== current.companyId || !existing.signatureValid ||
+          (existing.processStatus !== "PROCESSED" && !reconciliation) ||
+          record(existing.payloadJson).fingerprint !== fingerprint) reject("PAYMENT_EVENT_ID_CONFLICT");
+      return { duplicate: true, eventId: existing.id, reconciliation };
     }
+    const previousHold = await tx.paymentWebhookEvent.findFirst({ where: {
+      paymentIntentId: current.id, companyId: current.companyId, processStatus: "FAILED",
+      signatureValid: true, errorMessage: PAYMENT_RECONCILIATION_REQUIRED,
+    }, select: { id: true } });
+    const moneyMismatch = amount !== current.amountMinor || currency !== current.currency ||
+      (requestedAmount !== undefined && requestedAmount !== amount) ||
+      (current.providerPaymentId !== null && current.providerPaymentId !== providerPaymentId);
+    const reason = previousHold ? "prior_reconciliation" : moneyMismatch ? "provider_payment_mismatch"
+      : await issuanceMismatch(tx, current, context) ? "invoice_issuance_binding" : null;
+    if (reason) {
+      // Only a verified, exact-booking event reaches this branch. Leave all financial state untouched.
+      const evidence = await tx.paymentWebhookEvent.create({ data: {
+        companyId: current.companyId, provider: current.provider, environment: current.environment,
+        paymentIntentId: current.id, externalEventId: event.id, idempotencyKey: key, signatureValid: true,
+        processStatus: "FAILED", processedAt: new Date(), errorMessage: PAYMENT_RECONCILIATION_REQUIRED,
+        headersJson: paymentWebhookMetadata(input.headers, raw, parsed, true), payloadJson: { ...proof, fingerprint, reason },
+      } });
+      return { duplicate: false, eventId: evidence.id, reconciliation: true };
+    }
+    if (!["CARD", "TRANSFER"].includes(context.order.paymentType ?? "") ||
+        ["cancelled", "returned"].includes(context.order.status)) reject("PAYMENT_SOURCE_BINDING_REQUIRED");
     // Online-to-cash allocation uses legacy Float/custody logic without approved
     // exact allocation authority. Never silently settle it or fabricate FX/posting.
     if (context.order.serviceCharge !== 0 || context.order._count.cashCollections !== 0) reject("PAYMENT_CASH_ALLOCATION_REQUIRED");
@@ -140,7 +184,7 @@ async function applyPaymentWebhook(input: Input, deps: Dependencies & { db: Pris
       await tx.paymentAttempt.create({ data: { paymentIntentId: current.id, provider: current.provider, status: "ACCEPTED" } });
       await tx.paymentLedgerEntry.create({ data: { paymentIntentId: current.id, companyId: current.companyId, orderId: current.orderId, provider: current.provider, currency, amountMinor: amount, entryType: "payment", reference: receipt.id } });
     }
-    return { duplicate: false, eventId: receipt.id };
+    return { duplicate: false, eventId: receipt.id, reconciliation: false };
   }, { maxWait: 2000, timeout: 10000 }).catch(error => {
     // Different orders can compete for one configured event identity. Database
     // uniqueness rolls the losing transaction back; never retry business effects.
@@ -148,5 +192,6 @@ async function applyPaymentWebhook(input: Input, deps: Dependencies & { db: Pris
     throw error;
   });
   // A receipt is returned only after commit. No FX/posting/ticket/queue effects.
-  return { ok: true, eventId: event.id, webhookEventId: outcome.eventId, duplicate: outcome.duplicate };
+  return { ok: true, eventId: event.id, webhookEventId: outcome.eventId, duplicate: outcome.duplicate,
+    ...(outcome.reconciliation ? { reconciliationRequired: true as const } : {}) };
 }

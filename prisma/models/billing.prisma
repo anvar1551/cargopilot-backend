@@ -158,6 +158,7 @@ model OrderPriceApproval {
 }
 
 model InvoiceIssuanceReceipt {
+  paymentReservations PaymentIntent[]
   outbox BillingInvoiceOutbox[]
   id String @db.Uuid @id @default(dbgenerated("public.uuid_generate_v7()"))
   tenantId String @db.Uuid

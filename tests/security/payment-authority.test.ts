@@ -21,6 +21,10 @@ function fixture() {
   const invoice: any = { id: "invoice-a", tenantId:"tenant-a", orderId, companyId: companyA, customerEntityId: null,
     status: "issued", issuedAt: new Date("2026-09-01T12:00:00Z"), issuedByUserId: "issuer-a", amount: new Prisma.Decimal("1200.25"), currency: "USD" };
   const legalEntity: any = { id: "legal-a", tenantId:"tenant-a", companyId: companyA, isActive: true };
+  invoice.billingLegalEntityId = legalEntity.id;
+  invoice.billingPriceApprovalId = "accepted-price";
+  const issuance = { id: "issuance-a", invoiceId: invoice.id, tenantId: invoice.tenantId, companyId: invoice.companyId,
+    orderId: invoice.orderId, legalEntityId: legalEntity.id, priceApprovalId: invoice.billingPriceApprovalId, total: invoice.amount, currency: invoice.currency };
   const policy: any = { onlinePaymentsEnabled: true, defaultProvider: "STRIPE", allowProviderOverride: false };
   const config: any = { id: "config-a", companyId: companyA, provider: "STRIPE", environment: "TEST", isEnabled: true, secretPlain: "sk_test_synthetic" };
   const intents: any[] = [];
@@ -28,6 +32,8 @@ function fixture() {
     companyMembership: { findFirst: jest.fn(async () => membership) },
     order: { findUnique: jest.fn(async () => order), update: jest.fn() },
     invoice: { findUnique: jest.fn(async () => invoice) },
+    invoiceIssuanceReceipt: { findUnique: jest.fn(async () => issuance) },
+    paymentWebhookEvent: { findFirst: jest.fn(async () => null) },
     financeLegalEntity: { findUnique: jest.fn(async () => legalEntity) },
     companyPaymentSetting: { findUnique: jest.fn(async () => policy) },
     paymentProviderConfig: { findFirst: jest.fn(async ({where}:any) => where.id===config.id && where.companyId===config.companyId && where.provider===config.provider && where.environment===config.environment && config.isEnabled ? {id:config.id} : null) },
@@ -59,7 +65,7 @@ function fixture() {
     expect(db.paymentAttempt.create).not.toHaveBeenCalled(); expect(db.order.update).not.toHaveBeenCalled();
     expect(createPayment).not.toHaveBeenCalled();
   };
-  return { user, membership, order, invoice, legalEntity, policy, config, intents, db, createPayment, resolveConfig, adapter, call, noEffects };
+  return { user, membership, order, invoice, legalEntity, issuance, policy, config, intents, db, createPayment, resolveConfig, adapter, call, noEffects };
 }
 
 const previousEnabled = process.env.PAYMENTS_ENABLED;
@@ -73,7 +79,7 @@ afterAll(() => {
 it("creates a company-owned invoice payment using exact amount and authoritative legal entity", async () => {
   const f = fixture(); const result = await f.call();
   expect(result).toMatchObject({ paymentIntentId: "intent-a", reused: false, status: "requires_action" });
-  expect(f.intents[0]).toMatchObject({ amountMinor: 120025n, currency: "USD", companyId: companyA,
+  expect(f.intents[0]).toMatchObject({ amountMinor: 120025n, currency: "USD", companyId: companyA, reservationIssuanceReceiptId: "issuance-a",
     metadataJson: { invoiceId: "invoice-a", legalEntityId: "legal-a" } });
   expect(f.db.companyMembership.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ userId: "user-a", status: "active", companyId: companyA }) }));
   expect(f.resolveConfig).toHaveBeenCalledWith({ companyId: companyA, provider: "STRIPE", environment: "TEST" }, f.db);
@@ -125,7 +131,7 @@ it.each([
   ["foreign provider company", (f: ReturnType<typeof fixture>) => { f.config.companyId = companyB; }],
   ["provider environment mismatch", (f: ReturnType<typeof fixture>) => { f.config.environment = "PRODUCTION"; }],
   ["missing environment", () => { delete process.env.PAYMENTS_ENVIRONMENT; }],
-  ["sub-minor invoice precision", (f: ReturnType<typeof fixture>) => { f.invoice.amount = new Prisma.Decimal("12.001"); }],
+  ["sub-minor invoice precision", (f: ReturnType<typeof fixture>) => { f.invoice.amount = f.issuance.total = new Prisma.Decimal("12.001"); }],
 ] as const)("rejects %s without business writes or provider effects", async (_name, change) => {
   const f = fixture(); change(f); await expect(f.call()).rejects.toBeDefined(); f.noEffects();
 });
@@ -165,7 +171,7 @@ it.each([{ metadata: { changed: true } }, { provider: "PAYME" }, { returnUrl: "h
 });
 
 it("rejects changed invoice authority on the same key", async () => {
-  const f = fixture(); await f.call(); f.invoice.amount = new Prisma.Decimal("999");
+  const f = fixture(); await f.call(); f.invoice.amount = f.issuance.total = new Prisma.Decimal("999");
   await expect(f.call()).rejects.toMatchObject({ statusCode: 409 }); expect(f.createPayment).toHaveBeenCalledTimes(1);
 });
 
@@ -228,8 +234,28 @@ it("requires a stable retry key and rejects financial fields on the retry HTTP c
   expect(createPaymentIntentSchema.safeParse({ orderId, idempotencyKey: key, amountMinor: "120025" }).success).toBe(true);
 });
 
-it.each(["reservationAcceptedAt","reservationTenantId","reservationInvoiceId","reservationLegalEntityId","reservationAuthorityHash","reservationRequestHash","reservationIssuedAt"])("retry rejects missing/conflicting typed %s before writes or provider replay",async field=>{
+it.each(["reservationAcceptedAt","reservationTenantId","reservationInvoiceId","reservationIssuanceReceiptId","reservationLegalEntityId","reservationAuthorityHash","reservationRequestHash","reservationIssuedAt"])("retry rejects missing/conflicting typed %s before writes or provider replay",async field=>{
  const f=fixture();await f.call();f.intents[0][field]=null;
  [f.db.paymentIntent.create,f.db.paymentIntent.updateMany,f.db.paymentAttempt.create,f.db.order.update,f.createPayment].forEach((mock:any)=>mock.mockClear());
  await expect(f.call()).rejects.toMatchObject({statusCode:409});f.noEffects();
+});
+
+it.each(["missing", "invoiceId", "tenantId", "companyId", "orderId", "legalEntityId", "priceApprovalId", "currency", "total"])(
+  "blocks an absent or mismatched issuance receipt (%s) before provider work", async field => {
+    const f = fixture();
+    if (field === "missing") f.db.invoiceIssuanceReceipt.findUnique.mockResolvedValue(null);
+    else Object.assign(f.issuance, { [field]: field === "total" ? new Prisma.Decimal(1) : "mismatch" });
+    await expect(f.call()).rejects.toMatchObject({ code: "PAYMENT_ISSUANCE_RECEIPT_REQUIRED" });
+    f.noEffects();
+    expect(f.resolveConfig).not.toHaveBeenCalled();
+  },
+);
+
+it("never redispatches or returns a checkout link after verified reconciliation is required", async () => {
+  const f = fixture();
+  await f.call();
+  jest.clearAllMocks();
+  f.db.paymentWebhookEvent.findFirst.mockResolvedValue({ id: "webhook-evidence" });
+  await expect(f.call()).rejects.toMatchObject({ code: "PAYMENT_RECONCILIATION_REQUIRED" });
+  f.noEffects();
 });

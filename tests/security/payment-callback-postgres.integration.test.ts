@@ -1,3 +1,4 @@
+import { paymentInvoiceFixture } from "./payment-issued-invoice.fixture";
 import { Pool } from "pg";
 import { createPaymentCallbackDatabase } from "../../src/modules/payments-core/application/callback-database";
 
@@ -56,11 +57,24 @@ it("callback lookup indexes do not authorize ambiguous shared external reference
   await expect(acceptPaymentWebhook(request(event),deps())).rejects.toMatchObject({code:"PAYMENT_BOOKING_AMBIGUOUS"});
   expect(await snapshot()).toEqual(before);
 });
-async function accepted(company=fixture.financeLegalEntities[0]){
+async function accepted(company=fixture.financeLegalEntities[0], legacy = false){
   const order=await db.order.create({data:{tenantId:company.tenantId,ownerOrgId:company.companyId,orderNumber:randomUUID(),customerId:fixture.users[0].id,pickupAddress:"Synthetic",dropoffAddress:"Synthetic",paymentType:"CARD",paymentState:"PENDING",serviceCharge:0}});
-  const invoice=await db.invoice.create({data:{tenantId:company.tenantId,companyId:company.companyId,orderId:order.id,customerId:order.customerId,invoiceNumber:randomUUID(),amount:"1200.25",currency:"USD",status:"issued",issuedAt:new Date("2026-01-01"),issuedByUserId:fixture.users[0].id}});
-  const config=await db.paymentProviderConfig.findFirstOrThrow({where:{companyId:company.companyId}});
-  const intent=await db.paymentIntent.create({data:{reservationTenantId:company.tenantId,reservationInvoiceId:invoice.id,reservationLegalEntityId:company.id,reservationAcceptedAt:new Date(),reservationIssuedAt:invoice.issuedAt,reservationRequestHash:"a".repeat(64),reservationAuthorityHash:invoicePaymentAuthorityDigest({companyId:company.companyId,orderId:order.id,invoiceId:invoice.id,legalEntityId:company.id,amountMinor:120025n,currency:"USD",issuedAt:invoice.issuedAt!}),companyId:company.companyId,orderId:order.id,providerConfigId:config.id,provider:"STRIPE",environment:"TEST",amountMinor:120025n,currency:"USD",idempotencyKey:randomUUID(),status:"REQUIRES_ACTION",providerInvoiceId:"cs_"+randomUUID().replace(/-/g,""),metadataJson:{invoiceId:invoice.id,legalEntityId:company.id,phase0bAuthorityDigest:invoicePaymentAuthorityDigest({companyId:company.companyId,orderId:order.id,invoiceId:invoice.id,legalEntityId:company.id,amountMinor:120025n,currency:"USD",issuedAt:invoice.issuedAt!})}}});
+  const { invoice, issuance } = await paymentInvoiceFixture(db, order, legacy ? { billing: false, status: "paid" } : {});
+  const config = await db.paymentProviderConfig.findFirstOrThrow({ where: { companyId: company.companyId } });
+  const authorityHash = issuance && invoicePaymentAuthorityDigest({ companyId: company.companyId, orderId: order.id,
+    invoiceId: invoice.id, legalEntityId: company.id, issuanceReceiptId: issuance.id, amountMinor: 120025n,
+    currency: "USD", issuedAt: invoice.issuedAt! });
+  const intent = await db.paymentIntent.create({ data: {
+    companyId: company.companyId, orderId: order.id, provider: "STRIPE", providerConfigId: config.id,
+    environment: "TEST", amountMinor: 120025n, currency: "USD", idempotencyKey: randomUUID(),
+    status: legacy ? "SUCCEEDED" : "REQUIRES_ACTION", providerInvoiceId: "cs_" + randomUUID().replace(/-/g, ""),
+    ...(issuance && { reservationTenantId: company.tenantId, reservationInvoiceId: invoice.id,
+      reservationLegalEntityId: company.id, reservationIssuanceReceiptId: issuance.id,
+      reservationAcceptedAt: new Date(), reservationIssuedAt: invoice.issuedAt, reservationRequestHash: "a".repeat(64),
+      reservationAuthorityHash: authorityHash, metadataJson: { invoiceId: invoice.id, legalEntityId: company.id,
+        phase0bAuthorityDigest: authorityHash } }),
+  } });
+  if (legacy) await db.order.update({ where: { id: order.id }, data: { paymentState: "PAID" } });
   const event:any={id:"evt_"+randomUUID().replace(/-/g,""),object:"event",type:"checkout.session.completed",livemode:false,data:{object:{id:intent.providerInvoiceId,object:"checkout.session",status:"complete",payment_status:"paid",payment_intent:"pi_"+randomUUID().replace(/-/g,""),amount_total:120025,currency:"usd",metadata:{paymentIntentId:intent.id,companyId:company.companyId,orderId:order.id}}}};
   return {company,order,invoice,intent,config,event};
 }
@@ -71,7 +85,17 @@ it("valid actual offline Stripe signatures confirm each tenant/company separatel
 it("concurrent identical delivery commits one receipt/attempt/ledger and returns one duplicate",async()=>{const f=await accepted(),r=request(f.event);const result=await Promise.all([acceptPaymentWebhook(r,deps()),acceptPaymentWebhook(r,deps())]);expect(result.filter(v=>v.duplicate)).toHaveLength(1);for(const model of [db.paymentWebhookEvent,db.paymentAttempt,db.paymentLedgerEntry])expect(await (model as any).count({where:{paymentIntentId:f.intent.id}})).toBe(1);expect((await db.paymentIntent.findUniqueOrThrow({where:{id:f.intent.id}})).status).toBe("SUCCEEDED");});
 it("concurrent conflicting reuse across two bookings rolls the loser back",async()=>{const a=await accepted(),b=await accepted();b.event.id=a.event.id;const results=await Promise.allSettled([acceptPaymentWebhook(request(a.event),deps()),acceptPaymentWebhook(request(b.event),deps())]);expect(results.filter(r=>r.status==="fulfilled")).toHaveLength(1);expect((results.find(r=>r.status==="rejected")as PromiseRejectedResult).reason).toMatchObject({statusCode:409,code:"PAYMENT_EVENT_ID_CONFLICT"});const intents=[a.intent.id,b.intent.id];expect(await db.paymentWebhookEvent.count({where:{paymentIntentId:{in:intents}}})).toBe(1);expect(await db.paymentLedgerEntry.count({where:{paymentIntentId:{in:intents}}})).toBe(1);expect(await db.paymentAttempt.count({where:{paymentIntentId:{in:intents}}})).toBe(1);expect(await db.order.count({where:{id:{in:[a.order.id,b.order.id]},paymentState:"PAID"}})).toBe(1);});
 it("different verified events for the same payment do not duplicate financial effects",async()=>{const f=await accepted();await acceptPaymentWebhook(request(f.event),deps());f.event.id="evt_"+randomUUID().replace(/-/g,"");await acceptPaymentWebhook(request(f.event),deps());expect(await db.paymentWebhookEvent.count({where:{paymentIntentId:f.intent.id}})).toBe(2);expect(await db.paymentAttempt.count({where:{paymentIntentId:f.intent.id}})).toBe(1);expect(await db.paymentLedgerEntry.count({where:{paymentIntentId:f.intent.id}})).toBe(1);});
-it("forged authentication, money, currency and foreign metadata reject without any durable/business effects",async()=>{const f=await accepted();const before=await snapshot();await expect(acceptPaymentWebhook({...request(f.event),headers:{"stripe-signature":"invalid"}},deps())).rejects.toMatchObject({statusCode:403});for(const change of [{amount_total:1},{currency:"uzs"},{payment_status:"unpaid"},{metadata:{companyId:fixture.financeLegalEntities[1].companyId}},{metadata:{orderId:fixture.orders[2].id}},{metadata:{paymentIntentId:randomUUID()}}]){const event={...f.event,data:{object:{...f.event.data.object,...change}}};await expect(acceptPaymentWebhook(request(event),deps())).rejects.toMatchObject({statusCode:409});expect(await snapshot()).toEqual(before);}expect(await snapshot()).toEqual(before);});
+it("forged authentication, unpaid events and foreign metadata cannot create evidence or business effects", async () => {
+  const f = await accepted(), before = await snapshot();
+  await expect(acceptPaymentWebhook({ ...request(f.event), headers: { "stripe-signature": "invalid" } }, deps()))
+    .rejects.toMatchObject({ statusCode: 403 });
+  for (const change of [{ payment_status: "unpaid" }, { metadata: { companyId: fixture.financeLegalEntities[1].companyId } },
+    { metadata: { orderId: fixture.orders[2].id } }, { metadata: { paymentIntentId: randomUUID() } }]) {
+    const event = { ...f.event, data: { object: { ...f.event.data.object, ...change } } };
+    await expect(acceptPaymentWebhook(request(event), deps())).rejects.toMatchObject({ statusCode: 409 });
+    expect(await snapshot()).toEqual(before);
+  }
+});
 it("conflicting duplicate event cannot overwrite confirmation or change business state",async()=>{const f=await accepted();await acceptPaymentWebhook(request(f.event),deps());const before=await snapshot();const event={...f.event,data:{object:{...f.event.data.object,payment_intent:"pi_conflict"}}};await expect(acceptPaymentWebhook(request(event),deps())).rejects.toMatchObject({statusCode:409});expect(await snapshot()).toEqual(before);});
 it("current suspended tenant or owner denies a matching retry without mutations",async()=>{const f=await accepted();await acceptPaymentWebhook(request(f.event),deps());await db.tenant.update({where:{id:f.company.tenantId!},data:{status:"suspended"}});const before=await snapshot();try{await expect(acceptPaymentWebhook(request(f.event),deps())).rejects.toMatchObject({statusCode:409});expect(await snapshot()).toEqual(before);}finally{await db.tenant.update({where:{id:f.company.tenantId!},data:{status:"active"}});}});
 it("unsupported cash allocation and failed terminal state remain contained",async()=>{const f=await accepted();for(const data of [{serviceCharge:1},{serviceCharge:null},{serviceCharge:0,paymentState:"FAILED" as const}]){await db.order.update({where:{id:f.order.id},data});const before=await snapshot();await expect(acceptPaymentWebhook(request(f.event),deps())).rejects.toMatchObject({statusCode:409});expect(await snapshot()).toEqual(before);}});
@@ -108,4 +132,47 @@ it("bounded driver acquisition expires queued work without posting after capacit
   expect(await snapshot()).toEqual(before);
   await expect(acceptPaymentWebhook(request(f.event),deps())).resolves.toMatchObject({ok:true});
   expect(await db.paymentLedgerEntry.count({where:{paymentIntentId:f.intent.id}})).toBe(1);
+});
+
+it.each(["amount_total", "currency"])("signed mismatch of %s is held once without any financial effect", async field => {
+  const f = await accepted();
+  const before = await snapshot();
+  const invoiceBefore = await db.invoice.findUniqueOrThrow({ where: { id: f.invoice.id } });
+  const exact = f.event.data.object[field];
+  f.event.data.object[field] = field === "amount_total" ? 1 : "uzs";
+  const results = await Promise.all([acceptPaymentWebhook(request(f.event), deps()), acceptPaymentWebhook(request(f.event), deps())]);
+  expect(results.every(result => result.reconciliationRequired)).toBe(true);
+  expect(results.filter(result => result.duplicate)).toHaveLength(1);
+  const after = await snapshot();
+  expect({ ...after, receipts: before.receipts }).toEqual(before);
+  const receipts = after.receipts.filter(event => event.paymentIntentId === f.intent.id);
+  expect(receipts).toHaveLength(1);
+  expect(receipts[0]).toMatchObject({ signatureValid: true, processStatus: "FAILED",
+    errorMessage: "PAYMENT_RECONCILIATION_REQUIRED", payloadJson: { providerPaymentId: f.event.data.object.payment_intent } });
+  expect(await db.invoice.findUniqueOrThrow({ where: { id: f.invoice.id } })).toEqual(invoiceBefore);
+  f.event.id = "evt_" + randomUUID().replace(/-/g, "");
+  f.event.data.object[field] = exact;
+  await expect(acceptPaymentWebhook(request(f.event), deps())).resolves.toMatchObject({ reconciliationRequired: true });
+  expect(await db.paymentLedgerEntry.count({ where: { paymentIntentId: f.intent.id } })).toBe(0);
+});
+
+it("already-paid unbound invoice retains signed provider reference without adopting historical financial state", async () => {
+  const f = await accepted(fixture.financeLegalEntities[0], true);
+  const counts = async () => ({
+    invoice: await db.invoice.findUniqueOrThrow({ where: { id: f.invoice.id } }),
+    issuance: await db.invoiceIssuanceReceipt.count({ where: { invoiceId: f.invoice.id } }),
+    ledger: await db.paymentLedgerEntry.count({ where: { paymentIntentId: f.intent.id } }),
+    refunds: await db.paymentRefund.count({ where: { paymentIntentId: f.intent.id } }),
+    order: await db.order.findUniqueOrThrow({ where: { id: f.order.id } }),
+    intent: await db.paymentIntent.findUniqueOrThrow({ where: { id: f.intent.id } }),
+  });
+  const before = await counts();
+  expect(before).toMatchObject({ invoice: { status: "paid" }, order: { paymentState: "PAID" }, issuance: 0, ledger: 0, refunds: 0 });
+  await expect(acceptPaymentWebhook(request(f.event), deps())).resolves.toMatchObject({ duplicate: false, reconciliationRequired: true });
+  await expect(acceptPaymentWebhook(request(f.event), deps())).resolves.toMatchObject({ duplicate: true, reconciliationRequired: true });
+  expect(await counts()).toEqual(before);
+  const evidence = await db.paymentWebhookEvent.findMany({ where: { paymentIntentId: f.intent.id } });
+  expect(evidence).toMatchObject([{ processStatus: "FAILED", signatureValid: true, payloadJson: {
+    reason: "invoice_issuance_binding", providerPaymentId: f.event.data.object.payment_intent, amountMinor: "120025", currency: "USD",
+  } }]);
 });
