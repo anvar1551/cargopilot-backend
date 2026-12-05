@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "noEmit": true
+  },
+  "include": [
+    "src/types/**/*.d.ts",
+    "tests/realtime/*.cases.ts",
+    "tests/security/linehaul-postgres.integration.test.ts",
+    "tests/security/warehouse-connection-route.cases.ts"
+  ],
+  "exclude": ["node_modules"]
+}

@@ -1,0 +1,25 @@
+"use client";
+import { Suspense } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { useQuery } from '@tanstack/react-query';
+import { ParcelReceivingPanel } from '@/components/workspace/ParcelReceivingWorkspace';
+import { readCustody, type CustodyPreflight } from '@/lib/custody-workspace';
+import { useWorkspaceSession } from '@/lib/workspace';
+
+function SelectedOrder() {
+  const { context, epoch } = useWorkspaceSession();
+  const params = useSearchParams();
+  const orderId = params.get('orderId'), warehouseId = params.get('warehouseId');
+  const preflight = useQuery({
+    queryKey: ['fixture-receiving-preflight', context, orderId],
+    enabled: !!context && !!orderId,
+    queryFn: () => readCustody<CustodyPreflight>(context!, '/api/orders/' + orderId + '/custody'),
+    retry: false,
+  });
+  return context && orderId && warehouseId && preflight.data
+    ? <ParcelReceivingPanel key={JSON.stringify([epoch,orderId,warehouseId])} context={context}
+        orderId={orderId} warehouseId={warehouseId} warehouseName="Disposable warehouse"
+        preflight={preflight.data} onChanged={() => { void preflight.refetch(); }} />
+    : <p role={preflight.isError ? 'alert' : 'status'}>{preflight.isError ? 'Receiving preflight denied' : 'Loading receiving preflight'}</p>;
+}
+export default function Page() { return <Suspense fallback={<p>Loading receiving fixture</p>}><SelectedOrder /></Suspense>; }

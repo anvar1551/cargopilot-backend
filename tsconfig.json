@@ -9,5 +9,10 @@
     "skipLibCheck": true
   },
   "include": ["src", "src/types", "tests", "scripts"],
-  "exclude": ["node_modules"]
+  "exclude": [
+    "node_modules",
+    "tests/realtime/*.cases.ts",
+    "tests/security/linehaul-postgres.integration.test.ts",
+    "tests/security/warehouse-connection-route.cases.ts"
+  ]
 }

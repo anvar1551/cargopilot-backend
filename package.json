@@ -26,6 +26,7 @@
     "test:integration:carrier": "ts-node-dev --transpile-only scripts/integration/carrier-booking-smoke.ts",
     "test:integration:route-template-carrier": "ts-node-dev --transpile-only scripts/integration/route-template-carrier-smoke.ts",
     "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.realtime-tests.json",
     "start": "node dist/src/index.js",
     "start:worker:analytics": "node dist/src/workers/analytics.worker.js",
     "start:worker:analytics-outbox": "node dist/src/workers/analytics-outbox.worker.js",
