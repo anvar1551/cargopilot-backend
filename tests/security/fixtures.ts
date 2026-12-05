@@ -1,3 +1,11 @@
+import type { Prisma } from "@prisma/client";
+
+export function readMockRawQuery(query: Prisma.Sql | TemplateStringsArray, ...bindings: unknown[]) {
+  return "text" in query
+    ? { text: query.text, values: query.values }
+    : { text: query.join("?"), values: bindings };
+}
+
 // In-process tests never instantiate Prisma or connect to a service.
 export const databaseCalls: Array<{ model: string; method: string; args: unknown[] }> = [];
 const databaseSpies: jest.Mock[] = [];

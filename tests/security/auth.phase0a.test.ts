@@ -6,7 +6,7 @@ import routes from "../../src/modules/identity-access/transport/fastify-routes";
 import * as authService from "../../src/modules/identity-access/application/auth.service";
 import { loadAccessSnapshot, clearIdentityAccessCacheForUser } from "../../src/modules/identity-access/access-control";
 import { BoundedLocalRateLimitStore, createAbuseRateLimiter } from "../../src/shared/http/abuseRateLimit";
-import { database, databaseCalls, expectNoDatabaseCalls, expectNoSensitiveFields } from "./fixtures";
+import { database, databaseCalls, expectNoDatabaseCalls, expectNoSensitiveFields, readMockRawQuery } from "./fixtures";
 
 jest.mock("../../src/config/prismaClient", () => ({ __esModule: true, default: require("./fixtures").database }));
 jest.mock("../../src/config/redis", () => ({
@@ -142,6 +142,11 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
   it("keeps an authenticated inviter's session usable while creation is contained", async () => {
     const inviter = { ...snapshot, permissionCodes: ["membership.invite"] };
     jest.mocked(loadAccessSnapshot).mockResolvedValue(inviter);
+    database.organization.findFirst.mockResolvedValue({ name: "Company A" });
+    const workspaceQuery = {
+      where: { id: inviter.companyId, tenantId: inviter.tenantId, isActive: true, type: "company" },
+      select: { name: true },
+    };
     const app = await appWith();
     const headers = { authorization: `Bearer ${sessionToken()}` };
     const create = jest.spyOn(authService, "createUserByCompanyAdmin");
@@ -149,13 +154,21 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
       const before = await app.inject({ url: "/api/auth/me", headers });
       expect(before.statusCode).toBe(200);
       expect(before.json().user.permissionCodes).toContain("membership.invite");
+      expect(before.json().workspace).toEqual({ companyName: "Company A" });
+      expect(database.organization.findFirst).toHaveBeenCalledTimes(1);
+      expect(database.organization.findFirst).toHaveBeenCalledWith(workspaceQuery);
+      database.organization.findFirst.mockClear();
       const result = await app.inject({ method: "POST", url: "/api/auth", headers,
         payload: { name: "New user", email: "new@example.test", password: "test-password", roleCodes: ["super_admin"] } });
       expect(result.statusCode).toBe(403);
+      expectNoDatabaseCalls();
       const after = await app.inject({ url: "/api/auth/me", headers });
       expect(after.statusCode).toBe(200);
       expect(after.json()).toEqual(before.json());
       expect(create).not.toHaveBeenCalled();
+      expect(database.organization.findFirst).toHaveBeenCalledTimes(1);
+      expect(database.organization.findFirst).toHaveBeenCalledWith(workspaceQuery);
+      database.organization.findFirst.mockClear();
       expectNoDatabaseCalls();
     } finally { await app.close(); }
   });
@@ -165,7 +178,15 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
     database.companyMembership.findMany.mockResolvedValue([boundMembership]);
     database.companyMembership.findFirst.mockResolvedValue(boundMembership);
     database.userRefreshSession.create.mockResolvedValue({});
-    database.$executeRaw.mockResolvedValue(0); database.$queryRaw.mockImplementation(async (sql: any) => sql.text.includes('FROM "User"') ? [{ id: "10000000-0000-4000-8000-000000000001", password: hash }] : []);
+    database.credentialSecurityEvent.create.mockResolvedValue({});
+    database.$executeRaw.mockResolvedValue(0);
+    database.$queryRaw.mockImplementation(async (...args: Parameters<typeof readMockRawQuery>) => {
+      const { text } = readMockRawQuery(...args);
+      if (text.includes("to_regprocedure('company_control.manager_context(uuid)')")) return [{ present: false }];
+      if (text.includes('FROM "User"')) return [{ id: boundMembership.userId, password: hash }];
+      if (text.includes("pg_advisory_xact_lock")) return [];
+      throw new Error("Unexpected authentication query");
+    });
     database.userRefreshSession.updateMany.mockResolvedValue({ count: 1 });
     database.$transaction.mockImplementation(async (run: any) => run(database));
     const app = await appWith();

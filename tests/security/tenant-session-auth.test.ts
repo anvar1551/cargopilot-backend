@@ -12,7 +12,7 @@ import bcrypt from "bcryptjs";
 import Fastify from "fastify";
 import jwt from "jsonwebtoken";
 import { createHash } from "crypto";
-import { database } from "./fixtures";
+import { database, readMockRawQuery } from "./fixtures";
 import routes from "../../src/modules/identity-access/transport/fastify-routes";
 import { fastifyAuth } from "../../src/modules/identity-access/transport/fastify-auth";
 import {
@@ -103,10 +103,13 @@ describe("JWT dependency logout HTTP contract", () => {
       return origin;
     });
     let leafRevoked = false;
-    database.$queryRaw.mockImplementation(async (sql: any) => sql.text.includes("FOR KEY SHARE") ? [{ id: sql.values[0] }] : sql.text.includes("pg_advisory") ? [] : [
-      sql.values[0] === origin.id ? origin : { ...origin, id: next, rotationDepth: 1,
-        revokedAt: leafRevoked ? new Date() : null, replacementDepth: null, replacedBySessionId: null },
-    ]);
+    database.$queryRaw.mockImplementation(async (...args: Parameters<typeof readMockRawQuery>) => {
+      const { text, values } = readMockRawQuery(...args);
+      if (text.includes("FOR KEY SHARE")) return [{ id: values[0] }];
+      if (text.includes("pg_advisory_xact_lock")) return [];
+      return [values[0] === origin.id ? origin : { ...origin, id: next, rotationDepth: 1,
+        revokedAt: leafRevoked ? new Date() : null, replacementDepth: null, replacedBySessionId: null }];
+    });
     const app = Fastify();
     try {
       await app.register(routes, { prefix: "/api/auth", rateLimiter: allowLimiter });
@@ -144,14 +147,32 @@ describe("JWT dependency logout HTTP contract", () => {
   });
 });
 
-function resetDatabaseMocks() {
+function resetDatabaseMocks(deniedManagerMembership?: string) {
   [database.user.findUnique, database.companyMembership.findFirst, database.companyMembership.findMany,
     database.userRefreshSession.create, database.userRefreshSession.findUnique,
     database.userRefreshSession.updateMany, database.$transaction,
     database.order.create, database.customerEntity.create].forEach((mock) => mock.mockReset());
   database.user.findUnique.mockResolvedValue({ id: ids.user, password: passwordHash });
   database.$executeRaw.mockReset().mockResolvedValue(0);
-  database.$queryRaw.mockReset().mockImplementation(async (sql: any) => sql.text.includes('FROM "User"') ? [{ id: ids.user, password: passwordHash }] : sql.text.includes('WITH RECURSIVE') ? [{ id: ids.user, userId: ids.user, tenantId: ids.tenantA, tenantMembershipId: ids.tenantMembershipA, companyMembershipId: ids.membershipA, rotationDepth: 0, replacementDepth: null, replacedBySessionId: null, revokedAt: null, expiresAt: new Date(Date.now()+3600000), hop: 0 }] : []);
+  database.$queryRaw.mockReset().mockImplementation(async (...args: Parameters<typeof readMockRawQuery>) => {
+    const { text, values } = readMockRawQuery(...args);
+    if (text.includes("to_regprocedure('company_control.manager_context(uuid)')")) return [{ present: true }];
+    if (text.includes("company_control.manager_admits(")) {
+      expect(values).toHaveLength(1);
+      expect([ids.membershipA, ids.membershipB]).toContain(values[0]);
+      return [{ valid: values[0] !== deniedManagerMembership }];
+    }
+    if (text.includes('FROM "User"')) return [{ id: ids.user, password: passwordHash }];
+    if (text.includes("WITH RECURSIVE")) {
+      return [{
+        id: ids.user, userId: ids.user, tenantId: ids.tenantA, tenantMembershipId: ids.tenantMembershipA,
+        companyMembershipId: ids.membershipA, rotationDepth: 0, replacementDepth: null,
+        replacedBySessionId: null, revokedAt: null, expiresAt: new Date(Date.now() + 3_600_000), hop: 0,
+      }];
+    }
+    if (text.includes("pg_advisory_xact_lock")) return [];
+    throw new Error("Unexpected authentication query");
+  });
   database.credentialSecurityEvent.create.mockReset().mockResolvedValue({});
   database.userRefreshSession.create.mockResolvedValue({});
   database.userRefreshSession.updateMany.mockResolvedValue({ count: 1 });
@@ -282,6 +303,32 @@ describe("tenant-bound authentication sessions (mocked database evidence)", () =
     expect(database.userRefreshSession.updateMany).not.toHaveBeenCalled();
     expect(database.order.create).not.toHaveBeenCalled();
     expect(database.customerEntity.create).not.toHaveBeenCalled();
+  });
+
+  it("denies login and existing access for a membership rejected by manager admission", async () => {
+    resetDatabaseMocks(ids.membershipA);
+    database.companyMembership.findFirst.mockResolvedValue(membership());
+    await expect(loginUser({ email: "user@example.test", password: "correct-password",
+      companyMembershipId: ids.membershipA })).rejects.toThrow("Delegated access is unavailable");
+    expect(database.userRefreshSession.create).not.toHaveBeenCalled();
+
+    const boundSession = {
+      id: ids.user, sid: ids.user, membershipId: ids.membershipA, companyMembershipId: ids.membershipA,
+      companyId: ids.companyA, tenantId: ids.tenantA, tenantMembershipId: ids.tenantMembershipA,
+      tokenType: "access",
+    };
+    const token = jwt.sign(boundSession, secret, { expiresIn: "1h" });
+    const app = Fastify();
+    try {
+      app.get("/protected", { preHandler: fastifyAuth() }, async () => ({ ok: true }));
+      const response = await app.inject({ url: "/protected", headers: { authorization: `Bearer ${token}` } });
+      expect(response.statusCode).toBe(401);
+      const checkedMemberships = database.$queryRaw.mock.calls
+        .map((args: Parameters<typeof readMockRawQuery>) => readMockRawQuery(...args))
+        .filter(({ text }: { text: string }) => text.includes("company_control.manager_admits("))
+        .map(({ values }: { values: unknown[] }) => values);
+      expect(checkedMemberships).toEqual([[ids.membershipA], [ids.membershipA]]);
+    } finally { await app.close(); }
   });
 
   it("refreshes only the exact stored eligible context and rotates atomically", async () => {
