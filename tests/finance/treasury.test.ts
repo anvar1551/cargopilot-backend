@@ -1,19 +1,9 @@
 import {
   prepareBankStatement,
   preparePaymentRun,
-  secureBankIdentifier,
 } from "../../src/modules/finance-core/domain/treasury";
 
 describe("finance treasury domain", () => {
-  it("hashes normalized bank identifiers and exposes only a masked suffix", () => {
-    const first = secureBankIdentifier("UZ 12 3456 7890");
-    const second = secureBankIdentifier("uz1234567890");
-
-    expect(first.hash).toBe(second.hash);
-    expect(first.masked).toMatch(/\*+7890$/);
-    expect(first.masked).not.toContain("123456");
-  });
-
   it("builds exact payment-run totals and rejects duplicate payables", () => {
     expect(preparePaymentRun({
       paymentDate: new Date("2026-08-03T00:00:00.000Z"),

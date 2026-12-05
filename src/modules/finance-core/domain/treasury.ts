@@ -1,4 +1,3 @@
-import { createHash } from "crypto";
 import Decimal from "decimal.js";
 import { financeBadRequest, financeConflict } from "./finance.errors";
 import { assertFinanceCurrency } from "./ledger";
@@ -21,21 +20,6 @@ function signedAmount(value: string, field: string) {
   } catch {
     throw financeBadRequest(`${field} must be a decimal`, "FINANCE_TREASURY_AMOUNT_INVALID");
   }
-}
-
-export function secureBankIdentifier(identifier: string) {
-  const normalized = identifier.replace(/\s+/g, "").toUpperCase();
-  if (normalized.length < 4 || normalized.length > 100) {
-    throw financeBadRequest(
-      "Bank account identifier must contain between 4 and 100 characters",
-      "FINANCE_BANK_IDENTIFIER_INVALID",
-    );
-  }
-  const visible = normalized.slice(-4);
-  return {
-    hash: createHash("sha256").update(normalized).digest("hex"),
-    masked: `${"*".repeat(Math.min(12, Math.max(4, normalized.length - 4)))}${visible}`,
-  };
 }
 
 export type PaymentRunLineInput = { payableItemId: string; amount: string };

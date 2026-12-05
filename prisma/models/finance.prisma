@@ -933,7 +933,6 @@ model FinanceBankAccount {
   code                    String
   name                    String
   bankName                String
-  accountIdentifierHash   String
   accountIdentifierMasked String
   currency                String   @db.VarChar(3)
   isActive                Boolean  @default(true)
@@ -951,7 +950,6 @@ model FinanceBankAccount {
 
   @@unique([id, legalEntityId])
   @@unique([legalEntityId, code])
-  @@unique([legalEntityId, accountIdentifierHash])
   @@unique([legalEntityId, idempotencyKey])
   @@index([legalEntityId, isActive, currency])
   ownedBankStatements FinanceBankStatement[] @relation("StatementBankOwnership")

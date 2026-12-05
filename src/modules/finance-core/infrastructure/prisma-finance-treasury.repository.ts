@@ -136,74 +136,15 @@ function statementStatus(value?: string) {
 
 export class PrismaFinanceTreasuryRepository implements FinanceTreasuryRepositoryPort {
   async createBankAccount(command: Parameters<FinanceTreasuryRepositoryPort["createBankAccount"]>[0], actor: AppUser) {
-    await requireBankAccountMutation(actor, command);
-    return prisma.$transaction(async (tx) => {
-      const entity = await requireEntity(tx, command.companyId);
-      await lock(tx, `${entity.id}:bank-account:${command.idempotencyKey}`);
-      const existing = await tx.financeBankAccount.findUnique({
-        where: { legalEntityId_idempotencyKey: { legalEntityId: entity.id, idempotencyKey: command.idempotencyKey } },
-      });
-      if (existing) {
-        if (existing.accountIdentifierHash !== command.accountIdentifierHash ||
-          existing.code !== command.code || existing.currency !== command.currency) {
-          throw financeConflict("Bank-account idempotency key was reused with different contents", "FINANCE_IDEMPOTENCY_CONFLICT");
-        }
-        return tx.financeBankAccount.findUniqueOrThrow({ where: { id: existing.id }, select: bankAccountSelect });
-      }
-      const account = await tx.financeBankAccount.create({
-        data: {
-          legalEntityId: entity.id,
-          code: command.code,
-          name: command.name,
-          bankName: command.bankName,
-          accountIdentifierHash: command.accountIdentifierHash,
-          accountIdentifierMasked: command.accountIdentifierMasked,
-          currency: command.currency,
-          idempotencyKey: command.idempotencyKey,
-          metadataJson: json(command.metadata),
-          createdByUserId: command.actorUserId,
-          updatedByUserId: command.actorUserId,
-        },
-        select: bankAccountSelect,
-      });
-      await tx.financeAuditEvent.create({
-        data: {
-          legalEntityId: entity.id,
-          action: "finance.bank_account.created",
-          actorUserId: command.actorUserId,
-          detailsJson: { bankAccountId: account.id, code: account.code, currency: account.currency },
-        },
-      });
-      return account;
-    });
+    return requireBankAccountMutation(actor, command);
   }
 
   async listBankAccounts(actor: AppUser, page: TreasuryPage) {
     return listOwnedBankAccounts(actor, page);
   }
 
-  async changeBankAccountStatus(companyId: string, bankAccountId: string, actorUserId: string, isActive: boolean, actor: AppUser) {
-    await requireBankAccountMutation(actor, {companyId, actorUserId});
-    return prisma.$transaction(async (tx) => {
-      const account = await tx.financeBankAccount.findFirst({
-        where: { id: bankAccountId, legalEntity: { companyId } },
-      });
-      if (!account) throw financeNotFound("Bank account not found", "FINANCE_BANK_ACCOUNT_NOT_FOUND");
-      const updated = await tx.financeBankAccount.update({
-        where: { id: account.id },
-        data: { isActive, updatedByUserId: actorUserId },
-        select: bankAccountSelect,
-      });
-      await tx.financeAuditEvent.create({
-        data: {
-          legalEntityId: account.legalEntityId,
-          action: "finance.bank_account.status_changed",
-          actorUserId,
-          detailsJson: { bankAccountId: account.id, isActive },
-        },
-      });
-      return updated;
-    });
+  async changeBankAccountStatus(companyId: string, _bankAccountId: string, actorUserId: string, _isActive: boolean, actor: AppUser) {
+    return requireBankAccountMutation(actor, { companyId, actorUserId });
   }
 
   async createPaymentRun(command: Parameters<FinanceTreasuryRepositoryPort["createPaymentRun"]>[0], actor: AppUser) {

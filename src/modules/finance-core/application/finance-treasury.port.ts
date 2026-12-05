@@ -4,20 +4,9 @@ import type { ReturnTypeOfPrepareBankStatement, ReturnTypeOfPreparePaymentRun } 
 export type TreasuryPage = { cursor?: string; limit: number; status?: string };
 
 export interface FinanceTreasuryRepositoryPort {
-  createBankAccount(command: {
-    companyId: string;
-    actorUserId: string;
-    idempotencyKey: string;
-    code: string;
-    name: string;
-    bankName: string;
-    accountIdentifierHash: string;
-    accountIdentifierMasked: string;
-    currency: string;
-    metadata?: Record<string, unknown>;
-  }, actor: AppUser): Promise<any>;
+  createBankAccount(command: { companyId: string; actorUserId: string }, actor: AppUser): Promise<never>;
   listBankAccounts(actor: AppUser, page: TreasuryPage): Promise<any>;
-  changeBankAccountStatus(companyId: string, bankAccountId: string, actorUserId: string, isActive: boolean, actor: AppUser): Promise<any>;
+  changeBankAccountStatus(companyId: string, bankAccountId: string, actorUserId: string, isActive: boolean, actor: AppUser): Promise<never>;
 
   createPaymentRun(command: {
     companyId: string;

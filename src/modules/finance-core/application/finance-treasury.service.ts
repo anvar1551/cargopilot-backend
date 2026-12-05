@@ -5,7 +5,6 @@ import { financeConflict } from "../domain/finance.errors";
 import {
   prepareBankStatement,
   preparePaymentRun,
-  secureBankIdentifier,
   type BankStatementLineInput,
   type PaymentRunLineInput,
 } from "../domain/treasury";
@@ -25,20 +24,7 @@ export class FinanceTreasuryService {
     currency: string;
     metadata?: Record<string, unknown>;
   }, actor: AppUser) {
-    await requireBankAccountMutation(actor, input);
-    const identifier = secureBankIdentifier(input.accountIdentifier);
-    return this.repository.createBankAccount({
-      companyId: input.companyId,
-      actorUserId: input.actorUserId,
-      idempotencyKey: input.idempotencyKey,
-      code: input.code.trim().toUpperCase(),
-      name: input.name,
-      bankName: input.bankName,
-      currency: input.currency.trim().toUpperCase(),
-      accountIdentifierHash: identifier.hash,
-      accountIdentifierMasked: identifier.masked,
-      metadata: input.metadata,
-    }, actor);
+    return requireBankAccountMutation(actor, input);
   }
 
   async listBankAccounts(actor: AppUser, page: TreasuryPage) {
@@ -46,9 +32,8 @@ export class FinanceTreasuryService {
     return this.repository.listBankAccounts(actor, page);
   }
 
-  async changeBankAccountStatus(companyId: string, bankAccountId: string, actorUserId: string, isActive: boolean, actor: AppUser) {
-    await requireBankAccountMutation(actor, {companyId, actorUserId});
-    return this.repository.changeBankAccountStatus(companyId, bankAccountId, actorUserId, isActive, actor);
+  async changeBankAccountStatus(companyId: string, _bankAccountId: string, actorUserId: string, _isActive: boolean, actor: AppUser) {
+    return requireBankAccountMutation(actor, { companyId, actorUserId });
   }
 
   async createPaymentRun(input: {

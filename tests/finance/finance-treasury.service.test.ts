@@ -2,7 +2,6 @@ jest.mock("../../src/config/prismaClient",()=>({__esModule:true,default:require(
 jest.mock("../../src/modules/identity-access/access-control",()=>({loadAccessSnapshot:jest.fn()}));
 import { database } from "../security/fixtures";
 import { loadAccessSnapshot } from "../../src/modules/identity-access/access-control";
-import { secureBankIdentifier } from "../../src/modules/finance-core/domain/treasury";
 const actor:any={id:"actor",tenantId:"t",tenantMembershipId:"tm",companyId:"company",companyMembershipId:"cm",membershipId:"cm"};
 beforeEach(()=>{jest.clearAllMocks();jest.mocked(loadAccessSnapshot).mockResolvedValue({...actor,userId:"actor",permissionCodes:["finance.treasury.manage","finance.treasury.approve","finance.treasury.execute","finance.bankReconciliation.approve"],scopes:[{scopeType:"company",scopeRefId:"company"}]}as any);database.membershipScope.findFirst.mockResolvedValue({id:"scope"});});
 import { FinanceTreasuryService } from "../../src/modules/finance-core/application/finance-treasury.service";
@@ -32,9 +31,8 @@ function repository(): jest.Mocked<FinanceTreasuryRepositoryPort> {
 }
 
 describe("FinanceTreasuryService", () => {
-  it("masks identifiers but denies unaccepted bank persistence", async () => {
+  it("denies unaccepted bank persistence before repository access", async () => {
     const repo = repository();
-    repo.createBankAccount.mockResolvedValue({ id: "bank" });
     const service = new FinanceTreasuryService(repo);
 
     await expect(service.createBankAccount({
@@ -49,9 +47,7 @@ describe("FinanceTreasuryService", () => {
     },actor)).rejects.toMatchObject({code:"FINANCE_BANK_CONFIGURATION_APPROVAL_REQUIRED"});
 
     expect(repo.createBankAccount).not.toHaveBeenCalled();
-    const identifier=secureBankIdentifier("UZ1234567890");
-    expect(identifier.hash).toMatch(/^[a-f0-9]{64}$/);
-    expect(identifier.masked).toMatch(/\*+7890$/);
+
   });
 
   it("contains payment approval and contains unaccepted bank statement approval", async () => {
