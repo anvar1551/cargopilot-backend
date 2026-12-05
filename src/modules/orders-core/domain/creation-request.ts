@@ -17,7 +17,7 @@ const issued = new WeakSet<object>();
 const rowBindings = new WeakMap<object,string[]>();
 export type CreationRequest = Readonly<{
   tenantId: string; companyId: string; userId: string; tenantMembershipId: string; companyMembershipId: string;
-  operationId: string; kind: "order" | "import"; fingerprint: string; normalizationVersion: 1; rowCount: number;
+  operationId: string; kind: "order" | "import"; fingerprint: string; normalizationVersion: 1 | 2 | 3; rowCount: number;
 }>;
 export function creationOperationId(value: unknown) {
   if (typeof value !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value))
@@ -43,7 +43,7 @@ function canonical(value: unknown, depth=0): string {
 }
 function normalizeRow(row: CreateOrderRepoPayload) {
   row = { ...row, ...normalizeCreationReferences(row) };
-  return Object.fromEntries(fields.map(key => {
+  const normalized = Object.fromEntries(fields.map(key => {
     let value: unknown = row[key] ?? null;
     if (key==="senderAddressSnapshot" || key==="receiverAddressSnapshot") value = value == null ? null : Object.fromEntries(snapshotFields.map(k=>[k,(value as any)[k]??null]));
     if (["plannedPickupAt","plannedDeliveryAt","promiseDate"].includes(key) && value!=null) {
@@ -53,17 +53,22 @@ function normalizeRow(row: CreateOrderRepoPayload) {
     }
     return [key,value];
   }));
+  if (row.creationVersion === 3) return { ...normalized, note: row.note ?? null, coveragePolicyVersion: 1 };
+  return row.creationVersion === 2 ? { ...normalized, note: row.note ?? null } : normalized;
 }
 export function buildCreationRequest(actor: OrderActor, operationId: unknown, kind: "order" | "import", rows: CreateOrderRepoPayload[]): CreationRequest {
   if (!actor.id || !actor.tenantId || !actor.companyId || !actor.tenantMembershipId || !actor.companyMembershipId || actor.membershipId!==actor.companyMembershipId)
     throw authorityError("Tenant-bound creation context required",403);
   if (!rows.length || rows.length>100 || (kind==="order" && rows.length!==1)) throw authorityError("Invalid creation row count");
   const normalized = rows.map(normalizeRow);
-  const encoded = canonical({ version:1, kind, rows: normalized });
+  const version = rows[0].creationVersion ?? 1;
+  if (version === 3 && kind !== "order") throw authorityError("Coverage-aware import is not supported");
+  if (rows.some(row => (row.creationVersion ?? 1) !== version)) throw authorityError("Mixed creation versions are not supported");
+  const encoded = canonical({ version, kind, rows: normalized });
   if (Buffer.byteLength(encoded)>1024*1024) throw authorityError("Creation intent byte limit exceeded");
   const request: CreationRequest=Object.freeze({userId:actor.id,tenantId:actor.tenantId,companyId:actor.companyId,
     tenantMembershipId:actor.tenantMembershipId,companyMembershipId:actor.companyMembershipId,
-    operationId:creationOperationId(operationId),kind,fingerprint:createHash("sha256").update(encoded).digest("hex"),normalizationVersion:1,rowCount:rows.length});
+    operationId:creationOperationId(operationId),kind,fingerprint:createHash("sha256").update(encoded).digest("hex"),normalizationVersion:version,rowCount:rows.length});
   issued.add(request);
   rowBindings.set(request, normalized.map(row=>createHash("sha256").update(canonical({...row,currency:null})).digest("hex")));
   return request;

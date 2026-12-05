@@ -1,0 +1,131 @@
+// Additive onward lifecycle. Partial indexes, checks, deferred receipts and append-only guards remain authoritative SQL.
+
+model PackedLoadMovement {
+  id                                                                                                                                                          String                        @id @db.Uuid
+  tenantId                                                                                                                                                    String                        @db.Uuid
+  companyId                                                                                                                                                   String                        @db.Uuid
+  loadId                                                                                                                                                      String                        @db.Uuid
+  revisionId                                                                                                                                                  String                        @db.Uuid
+  reviewId                                                                                                                                                    String                        @db.Uuid
+  originWarehouseId                                                                                                                                           String                        @db.Uuid
+  nextUnloadWarehouseId                                                                                                                                       String                        @db.Uuid
+  status                                                                                                                                                      String                        @default("prepared")
+  version                                                                                                                                                     Int                           @default(0)
+  tripId                                                                                                                                                      String?                       @db.Uuid
+  createdAt                                                                                                                                                   DateTime                      @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  BulkPlanningSelectionParcel_BulkPlanningSelectionParcel_movementId_packedRevisionId_tenantId_companyIdToPackedLoadMovement                                  BulkPlanningSelectionParcel[] @relation("BulkPlanningSelectionParcel_movementId_packedRevisionId_tenantId_companyIdToPackedLoadMovement")
+  BulkPlanningSelectionParcel_BulkPlanningSelectionParcel_movementId_tenantId_companyIdToPackedLoadMovement                                                   BulkPlanningSelectionParcel[] @relation("BulkPlanningSelectionParcel_movementId_tenantId_companyIdToPackedLoadMovement")
+  HandlingPreparationScan_HandlingPreparationScan_movementId_loadRevisionId_tenantId_companyIdToPackedLoadMovement                                            HandlingPreparationScan[]     @relation("HandlingPreparationScan_movementId_loadRevisionId_tenantId_companyIdToPackedLoadMovement")
+  HandlingPreparationScan_HandlingPreparationScan_movementId_tenantId_companyIdToPackedLoadMovement                                                           HandlingPreparationScan[]     @relation("HandlingPreparationScan_movementId_tenantId_companyIdToPackedLoadMovement")
+  LinehaulPackedLoadSelection                                                                                                                                 LinehaulPackedLoadSelection[]
+  PackedLoadMovementReview_PackedLoadMovement_reviewId_loadId_revisionId_tenantId_companyId_originWarehouseId_nextUnloadWarehouseIdToPackedLoadMovementReview PackedLoadMovementReview      @relation("PackedLoadMovement_reviewId_loadId_revisionId_tenantId_companyId_originWarehouseId_nextUnloadWarehouseIdToPackedLoadMovementReview", fields: [reviewId, loadId, revisionId, tenantId, companyId, originWarehouseId, nextUnloadWarehouseId], references: [id, loadId, revisionId, tenantId, companyId, warehouseId, nextUnloadWarehouseId], onDelete: NoAction, onUpdate: NoAction, map: "Movement_exact_review")
+  PackedLoadMovementReview_PackedLoadMovement_reviewId_tenantId_companyIdToPackedLoadMovementReview                                                           PackedLoadMovementReview      @relation("PackedLoadMovement_reviewId_tenantId_companyIdToPackedLoadMovementReview", fields: [reviewId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadRevision                                                                                                                                          PackedLoadRevision            @relation(fields: [revisionId, loadId, tenantId, companyId], references: [id, loadId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_PackedLoadMovement_tenantId_nextUnloadWarehouseIdToWarehouse                                                                                      Warehouse                     @relation("PackedLoadMovement_tenantId_nextUnloadWarehouseIdToWarehouse", fields: [tenantId, nextUnloadWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_PackedLoadMovement_tenantId_originWarehouseIdToWarehouse                                                                                          Warehouse                     @relation("PackedLoadMovement_tenantId_originWarehouseIdToWarehouse", fields: [tenantId, originWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  LinehaulTrip                                                                                                                                                LinehaulTrip?                 @relation(fields: [tripId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([id, revisionId, tenantId, companyId], map: "Movement_exact_revision_identity")
+  @@unique([id, loadId, revisionId, tenantId, companyId])
+  @@unique([id, tenantId, companyId])
+  @@index([tenantId, companyId, originWarehouseId, status, id], map: "PackedLoadMovement_queue")
+}
+
+model PackedLoadMovementReview {
+  id                                                                                                                                                    String               @id @db.Uuid
+  tenantId                                                                                                                                              String               @db.Uuid
+  companyId                                                                                                                                             String               @db.Uuid
+  loadId                                                                                                                                                String               @db.Uuid
+  revisionId                                                                                                                                            String               @db.Uuid
+  warehouseId                                                                                                                                           String               @db.Uuid
+  nextUnloadWarehouseId                                                                                                                                 String               @db.Uuid
+  actorMembershipId                                                                                                                                     String               @db.Uuid
+  basisHash                                                                                                                                             String               @db.Char(64)
+  basis                                                                                                                                                 Json
+  operationId                                                                                                                                           String               @db.Uuid
+  createdAt                                                                                                                                             DateTime             @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  PackedLoadMovement_PackedLoadMovement_reviewId_loadId_revisionId_tenantId_companyId_originWarehouseId_nextUnloadWarehouseIdToPackedLoadMovementReview PackedLoadMovement[]  @relation("PackedLoadMovement_reviewId_loadId_revisionId_tenantId_companyId_originWarehouseId_nextUnloadWarehouseIdToPackedLoadMovementReview")
+  PackedLoadMovement_PackedLoadMovement_reviewId_tenantId_companyIdToPackedLoadMovementReview                                                           PackedLoadMovement[] @relation("PackedLoadMovement_reviewId_tenantId_companyIdToPackedLoadMovementReview")
+  CompanyMembership                                                                                                                                     CompanyMembership    @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  HandlingOperation                                                                                                                                     HandlingOperation    @relation(fields: [operationId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadRevision                                                                                                                                    PackedLoadRevision   @relation(fields: [revisionId, loadId, tenantId, companyId], references: [id, loadId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_PackedLoadMovementReview_tenantId_nextUnloadWarehouseIdToWarehouse                                                                          Warehouse            @relation("PackedLoadMovementReview_tenantId_nextUnloadWarehouseIdToWarehouse", fields: [tenantId, nextUnloadWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_PackedLoadMovementReview_tenantId_warehouseIdToWarehouse                                                                                    Warehouse            @relation("PackedLoadMovementReview_tenantId_warehouseIdToWarehouse", fields: [tenantId, warehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([id, loadId, revisionId, tenantId, companyId, warehouseId, nextUnloadWarehouseId], map: "MovementReview_exact_identity")
+  @@unique([id, tenantId, companyId])
+}
+
+model PackedLoadOpening {
+  id                           String                         @id @db.Uuid
+  tenantId                     String                         @db.Uuid
+  companyId                    String                         @db.Uuid
+  loadId                       String                         @db.Uuid
+  revisionId                   String                         @db.Uuid
+  warehouseId                  String                         @db.Uuid
+  actorMembershipId            String                         @db.Uuid
+  operationId                  String                         @db.Uuid
+  version                      Int                            @default(0)
+  status                       String                         @default("open")
+  reason                       String
+  createdAt                    DateTime                       @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership            CompanyMembership              @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  HandlingOperation            HandlingOperation              @relation(fields: [operationId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadRevision           PackedLoadRevision             @relation(fields: [revisionId, loadId, tenantId, companyId], references: [id, loadId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse                    Warehouse                      @relation(fields: [tenantId, warehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadOpeningObservation PackedLoadOpeningObservation[]
+  PackedLoadParcelLineage      PackedLoadParcelLineage[]
+
+  @@unique([id, revisionId, tenantId, companyId])
+  @@unique([id, tenantId, companyId])
+  @@unique([tenantId, companyId, loadId])
+}
+
+model PackedLoadOpeningObservation {
+  id                      String                    @id @db.Uuid
+  tenantId                String                    @db.Uuid
+  companyId               String                    @db.Uuid
+  openingId               String                    @db.Uuid
+  orderId                 String                    @db.Uuid
+  parcelId                String                    @db.Uuid
+  version                 Int
+  found                   Boolean
+  damaged                 Boolean
+  placement               String
+  notes                   String
+  evidenceIds             String[]                  @default([]) @db.Uuid
+  caseSetup               Json?
+  actorMembershipId       String                    @db.Uuid
+  operationId             String                    @db.Uuid
+  createdAt               DateTime                  @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  creationTransaction     Unsupported("xid8")       @default(dbgenerated("pg_current_xact_id()"))
+  CompanyMembership       CompanyMembership         @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadOpening       PackedLoadOpening         @relation(fields: [openingId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  HandlingOperation       HandlingOperation         @relation(fields: [operationId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  Parcel                  Parcel                    @relation(fields: [parcelId, orderId], references: [id, orderId], onDelete: NoAction, onUpdate: NoAction)
+  Order                   Order                     @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadParcelLineage PackedLoadParcelLineage[]
+
+  @@unique([id, openingId, tenantId, companyId, orderId, parcelId])
+  @@unique([id, tenantId, companyId])
+  @@unique([openingId, version, parcelId])
+  @@index([tenantId, companyId, openingId, parcelId, version(sort: Desc)], map: "OpeningObservation_latest")
+}
+
+model PackedLoadParcelLineage {
+  memberId                     String                       @id @db.Uuid
+  tenantId                     String                       @db.Uuid
+  companyId                    String                       @db.Uuid
+  sourceOpeningId              String                       @db.Uuid
+  sourceRevisionId             String                       @db.Uuid
+  sourceObservationId          String                       @db.Uuid
+  targetLoadId                 String                       @db.Uuid
+  orderId                      String                       @db.Uuid
+  parcelId                     String                       @db.Uuid
+  operationId                  String                       @db.Uuid
+  createdAt                    DateTime                     @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  PackedLoadMember             PackedLoadMember             @relation(fields: [memberId, tenantId, companyId, targetLoadId, orderId, parcelId], references: [id, tenantId, companyId, loadId, orderId, parcelId], onDelete: NoAction, onUpdate: NoAction)
+  HandlingOperation            HandlingOperation            @relation(fields: [operationId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadOpeningObservation PackedLoadOpeningObservation @relation(fields: [sourceObservationId, sourceOpeningId, tenantId, companyId, orderId, parcelId], references: [id, openingId, tenantId, companyId, orderId, parcelId], onDelete: NoAction, onUpdate: NoAction)
+  PackedLoadOpening            PackedLoadOpening            @relation(fields: [sourceOpeningId, sourceRevisionId, tenantId, companyId], references: [id, revisionId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+}

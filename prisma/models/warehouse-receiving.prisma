@@ -1,0 +1,211 @@
+// Additive parcel-receiving schema, verified against the owned disposable migration.
+// Check/append-only/owner triggers remain explicitly managed by migration SQL.
+model WarehouseReceiptOfferParcel {
+manifestParcelId String? @db.Uuid
+linehaulManifest LinehaulManifestParcel? @relation("LH_OfferManifest",fields:[manifestParcelId,parcelId],references:[id,parcelId],onDelete:NoAction,onUpdate:NoAction)
+  offerId String @db.Uuid
+  sessionId String @db.Uuid
+  parcelId String @db.Uuid
+  offer WarehouseReceiptOffer @relation(fields:[offerId,sessionId],references:[id,sessionId],onDelete:NoAction,onUpdate:NoAction)
+  parcel WarehouseParcelState @relation(fields:[sessionId,parcelId],references:[sessionId,parcelId],onDelete:NoAction,onUpdate:NoAction)
+  @@id([offerId,parcelId])
+}
+model WarehouseEvidence {
+  id                String             @id @db.Uuid
+  tenantId          String             @db.Uuid
+  companyId         String             @db.Uuid
+  orderId           String             @db.Uuid
+  parcelId          String             @db.Uuid
+  actorMembershipId String             @db.Uuid
+  storageKey        String             @unique
+  sha256            String             @db.Char(64)
+  incidentId        String?            @db.Uuid
+  createdAt         DateTime           @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership CompanyMembership  @relation(fields: [actorMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseIncident WarehouseIncident? @relation(fields: [incidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  Parcel            Parcel             @relation(fields: [parcelId, orderId], references: [id, orderId], onDelete: NoAction, onUpdate: NoAction)
+  Order             Order              @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model WarehouseIncident {
+  id                                                                          String                    @id @db.Uuid
+  sessionId                                                                   String                    @db.Uuid
+  tenantId                                                                    String                    @db.Uuid
+  companyId                                                                   String                    @db.Uuid
+  orderId                                                                     String                    @db.Uuid
+  parcelId                                                                    String                    @db.Uuid
+  warehouseId                                                                 String                    @db.Uuid
+  kind                                                                        String
+  status                                                                      String                    @default("open")
+  dispatchHold                                                                Boolean                   @default(true)
+  description                                                                 String
+  ownerMembershipId                                                           String                    @db.Uuid
+  fallbackMembershipId                                                        String                    @db.Uuid
+  reporterMembershipId                                                        String                    @db.Uuid
+  followUpAt                                                                  DateTime                  @db.Timestamptz(6)
+  originalDueAt                                                               DateTime                  @db.Timestamptz(6)
+  firstOverdueAt                                                              DateTime?                 @db.Timestamptz(6)
+  revision                                                                    Int                       @default(1)
+  authorizedRevision                                                          Int?
+  createdAt                                                                   DateTime                  @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  resolvedAt                                                                  DateTime?                 @db.Timestamptz(6)
+  lastCheckedAt                                                               DateTime                  @default(dbgenerated("'1970-01-01 00:00:00+00'::timestamp with time zone")) @db.Timestamptz(6)
+  WarehouseEvidence                                                           WarehouseEvidence[]
+  CompanyMembership_WarehouseIncident_fallbackMembershipIdToCompanyMembership CompanyMembership         @relation("WarehouseIncident_fallbackMembershipIdToCompanyMembership", fields: [fallbackMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  CompanyMembership_WarehouseIncident_ownerMembershipIdToCompanyMembership    CompanyMembership         @relation("WarehouseIncident_ownerMembershipIdToCompanyMembership", fields: [ownerMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  Parcel                                                                      Parcel                    @relation(fields: [parcelId, orderId], references: [id, orderId], onDelete: NoAction, onUpdate: NoAction)
+  CompanyMembership_WarehouseIncident_reporterMembershipIdToCompanyMembership CompanyMembership         @relation("WarehouseIncident_reporterMembershipIdToCompanyMembership", fields: [reporterMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseReceiptSession                                                     WarehouseReceiptSession   @relation(fields: [sessionId, tenantId, companyId, orderId], references: [id, tenantId, companyId, orderId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse                                                                   Warehouse                 @relation(fields: [tenantId, warehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseIncidentEvent                                                      WarehouseIncidentEvent[]
+  WarehouseIncidentNotice                                                     WarehouseIncidentNotice[]
+
+  @@unique([id, tenantId, companyId, orderId])
+  @@index([tenantId, companyId, warehouseId, status, followUpAt, id], map: "WarehouseIncident_scope_queue")
+}
+
+model WarehouseIncidentEvent {
+  id                 String             @id @db.Uuid
+  incidentId         String             @db.Uuid
+  operationId        String             @db.Uuid
+  actorMembershipId  String?            @db.Uuid
+  kind               String
+  content            Json
+  createdAt          DateTime           @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership  CompanyMembership? @relation(fields: [actorMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseIncident  WarehouseIncident  @relation(fields: [incidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseOperation WarehouseOperation @relation(fields: [operationId], references: [operationId], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model WarehouseIncidentNotice {
+  incidentId            String            @db.Uuid
+  stage                 String
+  recipientMembershipId String            @db.Uuid
+  notificationId        String            @db.Uuid
+  WarehouseIncident     WarehouseIncident @relation(fields: [incidentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  CompanyMembership     CompanyMembership @relation(fields: [recipientMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([incidentId, stage, recipientMembershipId])
+}
+
+model WarehouseOperation {
+  handling_HandlingReceiptEvidence_4 HandlingReceiptEvidence[] @relation("WH_New_HandlingReceiptEvidence_4")
+loadedManifests LinehaulManifestParcel[] @relation("LH_LoadReceipt")
+unloadedManifests LinehaulManifestParcel[] @relation("LH_UnloadReceipt")
+  intent Json
+  operationId            String                   @id @db.Uuid
+  tenantId               String                   @db.Uuid
+  companyId              String                   @db.Uuid
+  orderId                String                   @db.Uuid
+  actorMembershipId      String                   @db.Uuid
+  intentHash             String                   @db.Char(64)
+  kind                   String
+  result                 Json
+  createdAt              DateTime                 @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  WarehouseIncidentEvent WarehouseIncidentEvent[]
+  CompanyMembership      CompanyMembership        @relation(fields: [actorMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  Order                  Order                    @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseParcelEvent   WarehouseParcelEvent[]
+  WarehousePhysicalCheck WarehousePhysicalCheck?
+}
+
+model WarehouseParcelEvent {
+  id                   String               @id @db.Uuid
+  sessionId            String               @db.Uuid
+  parcelId             String               @db.Uuid
+  operationId          String               @db.Uuid
+  kind                 String
+  beforeState          Json
+  afterState           Json
+  createdAt            DateTime             @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  WarehouseOperation   WarehouseOperation   @relation(fields: [operationId], references: [operationId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseParcelState WarehouseParcelState @relation(fields: [sessionId, parcelId], references: [sessionId, parcelId], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model WarehouseParcelState {
+currentLegId String? @db.Uuid
+currentManifestParcelId String? @db.Uuid
+linehaulLeg OrderLeg? @relation("LH_CurrentLeg",fields:[currentLegId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+linehaulManifest LinehaulManifestParcel? @relation("LH_CurrentManifest",fields:[currentManifestParcelId,parcelId,orderId],references:[id,parcelId,orderId],onDelete:NoAction,onUpdate:NoAction)
+  historicalOffers WarehouseReceiptOfferParcel[]
+  sessionId               String                  @db.Uuid
+  parcelId                String                  @db.Uuid
+  orderId                 String                  @db.Uuid
+  holderMembershipId      String?                 @db.Uuid
+  warehouseId             String?                 @db.Uuid
+  pendingOfferId          String?                 @db.Uuid
+  WarehouseParcelEvent    WarehouseParcelEvent[]
+  CompanyMembership       CompanyMembership?      @relation(fields: [holderMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  Parcel                  Parcel                  @relation(fields: [parcelId, orderId], references: [id, orderId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseReceiptOffer   WarehouseReceiptOffer?  @relation(fields: [pendingOfferId, sessionId], references: [id, sessionId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseReceiptSession WarehouseReceiptSession @relation(fields: [sessionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse               Warehouse?              @relation(fields: [warehouseId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([sessionId, parcelId])
+}
+
+model WarehousePhysicalCheck {
+  id                 String             @id @db.Uuid
+  tenantId           String             @db.Uuid
+  companyId          String             @db.Uuid
+  orderId            String             @db.Uuid
+  warehouseId        String             @db.Uuid
+  actorMembershipId  String             @db.Uuid
+  expectedVersion    Int
+  parcelIds          String[]           @db.Uuid
+  method             String
+  operationId        String             @unique @db.Uuid
+  createdAt          DateTime           @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  consumedBy         String?            @unique @db.Uuid
+  CompanyMembership  CompanyMembership  @relation(fields: [actorMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseOperation WarehouseOperation @relation(fields: [operationId], references: [operationId], onDelete: NoAction, onUpdate: NoAction)
+  Order              Order              @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse          Warehouse          @relation(fields: [tenantId, warehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model WarehouseReceiptOffer {
+kind String @default("warehouse")
+driverMembershipId String? @db.Uuid
+linehaulTripId String? @db.Uuid
+linehaulStopId String? @db.Uuid
+linehaulLegId String? @db.Uuid
+linehaulRecipient CompanyMembership? @relation("LH_OfferRecipient",fields:[driverMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+linehaulTrip LinehaulTrip? @relation("LH_OfferTrip",fields:[linehaulTripId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+linehaulStop LinehaulTripStop? @relation("LH_OfferStop",fields:[linehaulStopId,linehaulTripId,tenantId,companyId],references:[id,tripId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+linehaulLeg OrderLeg? @relation("LH_OfferLeg",fields:[linehaulLegId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+  parcelMembership WarehouseReceiptOfferParcel[]
+  id                      String                  @id @db.Uuid
+  sessionId               String                  @db.Uuid
+  tenantId                String                  @db.Uuid
+  companyId               String                  @db.Uuid
+  orderId                 String                  @db.Uuid
+  offeringMembershipId    String                  @db.Uuid
+  warehouseId             String                  @db.Uuid
+  createdAt               DateTime                @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  WarehouseParcelState    WarehouseParcelState[]
+  CompanyMembership       CompanyMembership       @relation(fields: [offeringMembershipId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseReceiptSession WarehouseReceiptSession @relation(fields: [sessionId, tenantId, companyId, orderId], references: [id, tenantId, companyId, orderId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse               Warehouse               @relation(fields: [tenantId, warehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([id, sessionId])
+}
+
+model WarehouseReceiptSession {
+linehaul Boolean @default(false)
+  id                    String                  @id @db.Uuid
+  tenantId              String                  @db.Uuid
+  companyId             String                  @db.Uuid
+  orderId               String @db.Uuid
+  sourceEventId         String                  @db.Uuid
+  version               Int                     @default(0)
+  completed             Boolean                 @default(false)
+  createdAt             DateTime                @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  WarehouseIncident     WarehouseIncident[]
+  WarehouseParcelState  WarehouseParcelState[]
+  WarehouseReceiptOffer WarehouseReceiptOffer[]
+  OrderCustodyAction    OrderCustodyAction      @relation(fields: [sourceEventId, orderId], references: [id, orderId], onUpdate: NoAction)
+  Order                 Order                   @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onUpdate: NoAction)
+
+  @@unique([id, tenantId, companyId, orderId])
+  @@unique([sourceEventId, orderId])
+}

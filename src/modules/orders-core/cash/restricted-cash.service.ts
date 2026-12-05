@@ -1,4 +1,6 @@
+import { offerRecoveryAvailable } from '../domain/offer-recovery';
 import { billingHash } from "../../pricing-core/repo/billing-policy";
+import { readCashReceiptTrail } from './cash-receipt-read';
 import { Prisma } from "@prisma/client";
 import prisma from "../../../config/prismaClient";
 import { createHash } from "node:crypto";
@@ -17,6 +19,7 @@ const common={orderId:id,operationId:z.string().regex(/^[A-Za-z0-9:_-]{8,100}$/)
 const schemas={collect:z.object({...common,obligationId:id,warehouseId:id.optional()}).strict(),
  offer:z.object({...common,expectedEventId:id,recipientMembershipId:id,recipientWarehouseId:id.nullable()}).strict(),
  accept:z.object({...common,expectedEventId:id,offerId:id}).strict(),
+ cancel:z.object({...common,expectedEventId:id,offerId:id}).strict(),
  settle:z.object({...common,expectedEventId:id}).strict()};
 type Tx=Prisma.TransactionClient;
 type Cap=Awaited<ReturnType<typeof acceptedCashCapability>>;
@@ -68,7 +71,7 @@ async function target(tx:Tx,c:Cap,o:any,state:any,recipientId:string,recipientWa
   // destination must still have durable owned-order warehouse evidence; a
   // capability warehouse allowlist alone cannot manufacture that relationship.
   const evidence=await tx.orderCustodyAction.findFirst({where:{orderId:o.id,tenantId:c.tenantId,companyId:c.companyId,OR:[
-   {phase:"pickup-offered",destinationWarehouseId:recipientWarehouseId},
+   {phase:"pickup-offered",destinationWarehouseId:recipientWarehouseId,successors:{none:{action:"cancel-offer"}}},
    {phase:{in:["warehouse","transport-offered","transport","last-mile-offered","last-mile","delivered"]},warehouseId:recipientWarehouseId}
   ]},select:{id:true}});
   if(!evidence)return cashDenied("CASH_AUTHORITATIVE_DESTINATION_REQUIRED");
@@ -101,6 +104,7 @@ export async function executeRestrictedCash(actor:AppUser,action:keyof typeof sc
  const identities=[requested.companyMembershipId,...(stateHint?[stateHint.holderMembershipId]:[]),...(v.recipientMembershipId?[v.recipientMembershipId]:[]),...(offerHint?[offerHint.sourceMembershipId,offerHint.recipientMembershipId]:[])];
  return prisma.$transaction(async tx=>{
   await tx.$executeRaw`SET LOCAL lock_timeout='2000ms'`;await tx.$executeRaw`SET LOCAL statement_timeout='5000ms'`;
+  if(action==='cancel'&&!await offerRecoveryAvailable(tx))return cashDenied('OFFER_RECOVERY_UPDATE_REQUIRED',409);
   await pin(tx,identities,requested);const cap=await acceptedCashCapability(tx,actor,permission);
   if(!cap.kinds.includes(v.kind))return cashDenied("CASH_KIND_CEILING_REQUIRED");
   await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${"restricted-cash:"+requested.tenantId+":"+requested.companyId+":"+v.operationId},0))::text`;
@@ -148,11 +152,11 @@ export async function executeRestrictedCash(actor:AppUser,action:keyof typeof sc
     const to=await target(tx,cap,order,state,v.recipientMembershipId,v.recipientWarehouseId);
     offer=(await tx.$queryRaw<any[]>`INSERT INTO "RestrictedCashTransferOffer" ("operationId","tenantId","companyId","legalEntityId","orderId","collectionId",kind,amount,currency,"expectedEventId","sourceMembershipId","sourceUserId","sourceWarehouseId","recipientMembershipId","recipientUserId","recipientWarehouseId",fingerprint,note)
      VALUES (${v.operationId},${cap.tenantId}::uuid,${cap.companyId}::uuid,${cap.legalEntityId}::uuid,${order.id}::uuid,${row.id}::uuid,${v.kind},${amount},${currency},${state.eventId}::uuid,${cap.membershipId}::uuid,${cap.userId}::uuid,${state.holderWarehouseId}::uuid,${to.membershipId}::uuid,${to.userId}::uuid,${v.recipientWarehouseId}::uuid,${fingerprint},${v.note??null}) RETURNING id`)[0];
-   }else if(action==="accept"){
+   }else if(action==="accept"||action==="cancel"){
     offer=(await tx.$queryRaw<any[]>`SELECT * FROM "RestrictedCashTransferOffer" WHERE id=${v.offerId}::uuid AND "tenantId"=${cap.tenantId}::uuid AND "companyId"=${cap.companyId}::uuid FOR SHARE`)[0];
-    if(!offer||offer.recipientMembershipId!==cap.membershipId||offer.recipientUserId!==cap.userId||offer.sourceMembershipId!==state.holderMembershipId||offer.sourceWarehouseId!==state.holderWarehouseId||offer.expectedEventId!==state.eventId||offer.collectionId!==row.id||offer.legalEntityId!==cap.legalEntityId||offer.currency!==currency||!decimal(offer.amount).eq(amount))return cashDenied("CASH_OFFER_BINDING_REQUIRED");
-    await target(tx,source,order,state,cap.membershipId,offer.recipientWarehouseId);
-    holderMembershipId=cap.membershipId;holderUserId=cap.userId;holderWarehouseId=offer.recipientWarehouseId;
+    if(!offer||(action==="accept"&&(offer.recipientMembershipId!==cap.membershipId||offer.recipientUserId!==cap.userId))||(action==="cancel"&&(offer.sourceMembershipId!==cap.membershipId||offer.sourceUserId!==cap.userId))||offer.sourceMembershipId!==state.holderMembershipId||offer.sourceWarehouseId!==state.holderWarehouseId||offer.expectedEventId!==state.eventId||offer.collectionId!==row.id||offer.legalEntityId!==cap.legalEntityId||offer.currency!==currency||!decimal(offer.amount).eq(amount))return cashDenied("CASH_OFFER_BINDING_REQUIRED");
+    if(action==='accept'){await target(tx,source,order,state,cap.membershipId,offer.recipientWarehouseId);
+    holderMembershipId=cap.membershipId;holderUserId=cap.userId;holderWarehouseId=offer.recipientWarehouseId;}
    }else{
     if(cap.profileRevision!=="cash-settlement-checker.v1"||!state.holderWarehouseId||!cap.warehouseIds.includes(state.holderWarehouseId))return cashDenied("CASH_WAREHOUSE_SETTLEMENT_REQUIRED");
     const collector=await tx.cashCollectionEvent.findFirst({where:{cashCollectionId:row.id,eventType:"collected"},orderBy:[{createdAt:"asc"},{id:"asc"}]});
@@ -160,7 +164,14 @@ export async function executeRestrictedCash(actor:AppUser,action:keyof typeof sc
    }
   }
   let eventId=state?.eventId;
-  if(action!=="offer"){
+  if(action==='cancel'){
+   // Advance only the canonical event pointer. No cash amount, holder or collection mirror changes.
+   const event=(await tx.$queryRaw<{id:string;createdAt:Date}[]>`INSERT INTO "CashCollectionEvent" ("cashCollectionId","eventType",amount,note,"fromHolderType","fromHolderId","toHolderType","toHolderId","actorId","createdAt") VALUES (${row.id}::uuid,'offer_cancelled',NULL,${v.note??'Pending cash offer cancelled'},${state.holderWarehouseId?'warehouse':'driver'}::"CashHolderType",${state.holderWarehouseId??state.holderUserId},${state.holderWarehouseId?'warehouse':'driver'}::"CashHolderType",${state.holderWarehouseId??state.holderUserId},${cap.userId}::uuid,clock_timestamp()) RETURNING id,"createdAt"`)[0];
+   eventId=event.id;
+   await tx.cashCustodyOperation.create({data:{tenantId:cap.tenantId,companyId:cap.companyId,orderId:order.id,collectionId:row.id,eventId:event.id,actorId:cap.userId,companyMembershipId:cap.membershipId,operationKey:v.operationId,action:'cancel',fingerprint,amount,currency,resultJson:{eventId:event.id,offerId:offer.id}}});
+   await tx.$executeRaw`UPDATE "RestrictedCashState" SET "eventId"=${event.id}::uuid WHERE "collectionId"=${row.id}::uuid`;
+   await enqueueCargoPilotDomainEventsTx(tx,[{id:'cash-operation:'+event.id,type:'cash_handoff',tenantScope:'company:'+cap.companyId,entityId:order.id,occurredAt:event.createdAt.toISOString(),payload:{source:'cashCustody',action:'cancel',kind:v.kind,tenantId:cap.tenantId,companyId:cap.companyId,cashOperationEventId:event.id}}]);
+  }else if(action!=="offer"){
    const settled=action==="settle",toType=settled?"finance":holderWarehouseId?"warehouse":"driver";
    const event=await tx.cashCollectionEvent.create({data:{cashCollectionId:row.id,eventType:action==="collect"?"collected":settled?"settled":"handoff",amount:amount.toNumber(),actorId:cap.userId,note:v.note??null,
     fromHolderType:action==="collect"?"none":state.holderWarehouseId?"warehouse":"driver",fromHolderId:action==="collect"?null:state.holderWarehouseId??state.holderUserId,toHolderType:toType,toHolderId:settled?null:holderWarehouseId??holderUserId,createdAt:new Date()}});
@@ -194,13 +205,14 @@ export async function readRestrictedCash(actor:AppUser,input:unknown){
     (physical.phase='last-mile' AND physical."driverMembershipId"=${cap.membershipId}::uuid AND o."assignedDriverId"=${cap.userId}::uuid AND o.status='out_for_delivery'))))`:
    cap.profileRevision==="warehouse-cash.v1"?Prisma.sql`(${warehouseSql} OR (offer."recipientMembershipId"=${cap.membershipId}::uuid AND offer."recipientWarehouseId" IN (${Prisma.join(warehouses.map((x:string)=>Prisma.sql`${x}::uuid`))})) OR (s."collectionId" IS NULL AND o."currentWarehouseId" IN (${Prisma.join(warehouses.map((x:string)=>Prisma.sql`${x}::uuid`))})))`:
    warehouseSql;
-  const rows=await tx.$queryRaw<any[]>(Prisma.sql`SELECT basis."priceApprovalId" AS "obligationId",i."collectionParty",o.id AS "orderId",o."orderNumber",o.status AS "orderStatus",s."collectionId",s."eventId" AS "expectedEventId",COALESCE(s.amount,basis.amount)::text AS amount,COALESCE(s.currency,basis.currency) AS currency,s."holderMembershipId",s."holderWarehouseId",cc.status AS "cashStatus",offer.id AS "offerId",offer."recipientMembershipId",offer."recipientWarehouseId",price.total::text AS "acceptedServicePrice",price.currency AS "acceptedCurrency"
+  const rows=await tx.$queryRaw<any[]>(Prisma.sql`SELECT basis."priceApprovalId" AS "obligationId",i."collectionParty",COALESCE(NULLIF(payer."companyName",''),payer.name) AS "payerName",o.id AS "orderId",o."orderNumber",o.status AS "orderStatus",s."collectionId",s."eventId" AS "expectedEventId",COALESCE(s.amount,basis.amount)::text AS amount,COALESCE(s.currency,basis.currency) AS currency,s."holderMembershipId",s."holderWarehouseId",cc.status AS "cashStatus",offer.id AS "offerId",offer."recipientMembershipId",offer."recipientWarehouseId",price.total::text AS "acceptedServicePrice",price.currency AS "acceptedCurrency"
    FROM "Order" o LEFT JOIN "RestrictedCashState" s ON s."orderId"=o.id AND s.kind='service_charge' AND s."tenantId"=o."tenantId" AND s."companyId"=o."ownerOrgId" AND s."legalEntityId"=${cap.legalEntityId}::uuid
    LEFT JOIN "CashCollection" cc ON cc.id=s."collectionId"
    LEFT JOIN "RestrictedCashTransferOffer" offer ON offer."collectionId"=s."collectionId" AND offer."expectedEventId"=s."eventId" AND NOT EXISTS(SELECT 1 FROM "RestrictedCashReceipt" done WHERE done."transferOfferId"=offer.id AND done.action='accept')
    LEFT JOIN LATERAL(SELECT * FROM "OrderCustodyAction" a WHERE a."orderId"=o.id ORDER BY a.sequence DESC LIMIT 1) physical ON true
    LEFT JOIN "OrderPriceApproval" price ON price."snapshotId"=o."currentPriceApprovalId" AND price."orderId"=o.id AND price."tenantId"=o."tenantId" AND price."companyId"=o."ownerOrgId" AND price."legalEntityId"=${cap.legalEntityId}::uuid
    JOIN "OrderServiceCashObligation" basis ON basis."priceApprovalId"=price."snapshotId" AND basis."tenantId"=o."tenantId" AND basis."companyId"=o."ownerOrgId" AND basis."legalEntityId"=price."legalEntityId" AND basis."orderId"=o.id AND (s."collectionId" IS NULL OR (basis."collectionId"=s."collectionId" AND s."priceApprovalId"=basis."priceApprovalId"))
+   LEFT JOIN "CustomerEntity" payer ON payer.id=basis."payerCustomerEntityId" AND payer."tenantId"=basis."tenantId"
    JOIN "OrderServicePaymentInstruction" i ON i.id=basis."instructionId"
    WHERE o."tenantId"=${cap.tenantId}::uuid AND o."ownerOrgId"=${cap.companyId}::uuid AND (o."assignedOrgId" IS NULL OR o."assignedOrgId"=${cap.companyId}::uuid)
    AND ${cap.kinds.includes("service_charge")?Prisma.sql`true`:Prisma.sql`false`} AND ${visibility}
@@ -209,13 +221,18 @@ export async function readRestrictedCash(actor:AppUser,input:unknown){
    ORDER BY o.id LIMIT ${page.limit+1}`);
   const visible=rows.slice(0,page.limit);
   const names=await cashNames(tx,cap,visible);
-  const items=visible.map(r=>({id:r.orderId,orderId:r.orderId,orderNumber:r.orderNumber,orderStatus:r.orderStatus,obligationId:r.obligationId,collectionParty:r.collectionParty,kind:"service_charge",expectedEventId:r.expectedEventId??null,
+  const items=visible.map(r=>({id:r.orderId,orderId:r.orderId,orderNumber:r.orderNumber,orderStatus:r.orderStatus,obligationId:r.obligationId,collectionParty:r.collectionParty,payerName:r.payerName??null,kind:"service_charge",expectedEventId:r.expectedEventId??null,
    amount:r.amount??null,currency:r.currency??null,state:r.cashStatus??"preflight-required",offerId:r.offerId??null,recipientMembershipId:r.recipientMembershipId??null,recipientWarehouseId:r.recipientWarehouseId??null,
    holderMembershipId:r.cashStatus==="settled"?null:r.holderMembershipId??null,holderWarehouseId:r.cashStatus==="settled"?null:r.holderWarehouseId??null,acceptedServicePrice:r.acceptedServicePrice??null,acceptedCurrency:r.acceptedCurrency??null,
    holderName:r.cashStatus==="settled"?null:names.members.get(r.holderMembershipId)??null,holderWarehouseName:r.cashStatus==="settled"?null:names.warehouses.get(r.holderWarehouseId)??null,
    recipientName:names.members.get(r.recipientMembershipId)??null,recipientWarehouseName:names.warehouses.get(r.recipientWarehouseId)??null}));
   if(page.orderId&&!items.length)return cashDenied("CASH_WORK_NOT_FOUND",404);
-  return {items,meta:{limit:page.limit,hasNext:rows.length>page.limit,nextCursor:rows.length>page.limit?Buffer.from(JSON.stringify({v:1,context:binding,after:items[items.length-1].orderId})).toString("base64url"):null}};
+  // Exact-order activity inherits the same accepted capability, tenant, entity
+  // and current cash visibility. Queue reads do not perform per-order queries.
+  const recoveryAvailable=await offerRecoveryAvailable(tx);
+  const availableItems=items.map(item=>({...item,offerRecoveryAvailable:recoveryAvailable}));
+  const projected = page.orderId ? await Promise.all(availableItems.map(async item => ({ ...item, receiptTrail: await readCashReceiptTrail(tx,cap,item.orderId), eligibleWarehouses: item.holderMembershipId===cap.membershipId && !item.holderWarehouseId ? await tx.$queryRaw<{id:string;name:string;location:string|null}[]>`SELECT w.id,w.name,w.location FROM "Warehouse" w WHERE w."tenantId"=${cap.tenantId}::uuid AND w.id=ANY(${cap.warehouseIds}::uuid[]) AND EXISTS(SELECT 1 FROM "OrderCustodyAction" a WHERE a."orderId"=${item.orderId}::uuid AND a."tenantId"=${cap.tenantId}::uuid AND a."companyId"=${cap.companyId}::uuid AND ((a.phase='pickup-offered' AND a."destinationWarehouseId"=w.id AND NOT EXISTS(SELECT 1 FROM "OrderCustodyAction" resolution WHERE resolution."previousEventId"=a.id AND resolution.action='cancel-offer')) OR (a.phase IN ('warehouse','transport-offered','transport','last-mile-offered','last-mile','delivered') AND a."warehouseId"=w.id))) ORDER BY w.id LIMIT 100` : [] }))) : availableItems;
+  return {items:projected,meta:{limit:page.limit,hasNext:rows.length>page.limit,nextCursor:rows.length>page.limit?Buffer.from(JSON.stringify({v:1,context:binding,after:items[items.length-1].orderId})).toString("base64url"):null}};
  },{maxWait:3000,timeout:10000});
 }
 
@@ -223,7 +240,7 @@ async function cashNames(tx:Tx,cap:Cap,rows:any[]){
  const membershipIds=[...new Set(rows.flatMap(r=>[r.holderMembershipId,r.recipientMembershipId]).filter(Boolean))] as string[];
  const warehouseIds=[...new Set(rows.flatMap(r=>[r.holderWarehouseId,r.recipientWarehouseId]).filter(Boolean))] as string[];
  const members=await tx.companyMembership.findMany({where:{id:{in:membershipIds},tenantId:cap.tenantId,companyId:cap.companyId},select:{id:true,user:{select:{name:true}}}});
- const warehouses=await tx.warehouse.findMany({where:{id:{in:warehouseIds},tenantId:cap.tenantId},select:{id:true,name:true}});
+ const warehouses=await tx.warehouse.findMany({where:{id:{in:warehouseIds},tenantId:cap.tenantId},select:{id:true,name:true,location:true}});
  return {members:new Map(members.map(m=>[m.id,m.user.name])),warehouses:new Map(warehouses.map(w=>[w.id,w.name]))};
 }
 /** Accepted supplement, not token role/permission visibility. No grants or writes. */
@@ -231,7 +248,7 @@ export async function readRestrictedCashAccess(actor:AppUser){
  return prisma.$transaction(async tx=>{
   const cap=await acceptedCashCapability(tx,actor,"cash.custody.read",true);
   const ids=cap.profileRevision==="warehouse-cash.v1"?cap.warehouseIds.filter((x:string)=>cap.member.scopes.some((s:any)=>s.scopeType==="warehouse"&&s.scopeRefId===x)):cap.warehouseIds;
-  const warehouses=await tx.warehouse.findMany({where:{id:{in:ids},tenantId:cap.tenantId},select:{id:true,name:true},orderBy:{id:"asc"}});
+  const warehouses=await tx.warehouse.findMany({where:{id:{in:ids},tenantId:cap.tenantId},select:{id:true,name:true,location:true},orderBy:{id:"asc"}});
   return {membershipId:cap.membershipId,profileRevision:cap.profileRevision,acceptanceId:cap.acceptedOperationId,legalEntityId:cap.legalEntityId,permissions:cap.permissions,kinds:cap.kinds,warehouses};
  },{maxWait:3000,timeout:10000});
 }
@@ -263,4 +280,18 @@ export async function readRestrictedCashRecipients(actor:AppUser,input:unknown){
   }
   return {items,expectedEventId:state.eventId,meta:{limit:p.limit,hasNext:candidates.length>p.limit,nextCursor:candidates.length>p.limit?Buffer.from(JSON.stringify({v:1,context:binding,after:candidates[p.limit-1].membershipId})).toString("base64url"):null}};
  },{maxWait:3000,timeout:10000});
+}
+
+/** The offering actor may inspect only this original offer's outcome, not an unrelated current cash ledger. */
+export async function readRestrictedCashOfferOutcome(actor:AppUser,orderId:string,offerId:string){
+ id.parse(orderId);id.parse(offerId);
+ return prisma.$transaction(async tx=>{
+  const cap=await acceptedCashCapability(tx,actor,'cash.handoff',true);
+  const offer=(await tx.$queryRaw<any[]>`SELECT * FROM "RestrictedCashTransferOffer" WHERE id=${offerId}::uuid AND "orderId"=${orderId}::uuid AND "tenantId"=${cap.tenantId}::uuid AND "companyId"=${cap.companyId}::uuid AND "legalEntityId"=${cap.legalEntityId}::uuid AND "sourceMembershipId"=${cap.membershipId}::uuid AND "sourceUserId"=${cap.userId}::uuid`)[0];
+  if(!offer||!cap.kinds.includes(offer.kind))return cashDenied();
+  const endpoint=offer.recipientWarehouseId??offer.sourceWarehouseId;if(!cap.warehouseIds.includes(endpoint))return cashDenied();if(cap.profileRevision==='warehouse-cash.v1')warehouse(cap,endpoint);
+  const result=(await tx.$queryRaw<any[]>`SELECT s."eventId",c.status,u.name AS "holderName",w.name AS "warehouseName",recipient.name AS "recipientName",EXISTS(SELECT 1 FROM "RestrictedCashReceipt" r WHERE r."transferOfferId"=${offer.id}::uuid AND r.action='accept') AS accepted,EXISTS(SELECT 1 FROM "RestrictedCashReceipt" r WHERE r."transferOfferId"=${offer.id}::uuid AND r.action='cancel') AS cancelled FROM "RestrictedCashState" s JOIN "CashCollection" c ON c.id=s."collectionId" LEFT JOIN "User" u ON u.id=s."holderUserId" JOIN "User" recipient ON recipient.id=${offer.recipientUserId}::uuid LEFT JOIN "Warehouse" w ON w.id=s."holderWarehouseId" AND w."tenantId"=s."tenantId" WHERE s."collectionId"=${offer.collectionId}::uuid AND s."tenantId"=${cap.tenantId}::uuid AND s."companyId"=${cap.companyId}::uuid AND s."legalEntityId"=${cap.legalEntityId}::uuid`)[0];
+  if(!result)return cashDenied();const status=result.cancelled?'cancelled':result.accepted?'accepted':result.eventId===offer.expectedEventId&&result.status==='held'?'pending':null;if(!status)return cashDenied('CASH_OFFER_OUTCOME_UNAVAILABLE',409);
+  return {orderId,offerId,status,targetName:result.recipientName,currentHolderName:result.status==='settled'?'Settled':result.warehouseName??result.holderName,canCancel:status==='pending'&&await offerRecoveryAvailable(tx)};
+ },{timeout:10000});
 }

@@ -1,0 +1,274 @@
+// Additive internal truck trips; shipment journeys remain canonical OrderLeg records.
+model LinehaulVehicle {
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+registrationRef String
+label String
+active Boolean @default(true)
+version Int @default(0)
+@@unique([tenantId,companyId,registrationRef])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulVehicle_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+lh_LinehaulTrip_vehicle LinehaulTrip[] @relation("LH_LinehaulTrip_vehicle")
+}
+
+model LinehaulTrip {
+  handling_LinehaulPackedLoadSelection_0 LinehaulPackedLoadSelection[] @relation("WH_New_LinehaulPackedLoadSelection_0")
+custodyOffers WarehouseReceiptOffer[] @relation("LH_OfferTrip")
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+reference String
+status String @default("draft")
+version Int @default(0)
+routeMode String
+driverMembershipId String? @db.Uuid
+vehicleId String? @db.Uuid
+plannedDepartureAt DateTime? @db.Timestamptz(6)
+departureTimezone String
+limits Json
+publishedAt DateTime? @db.Timestamptz(6)
+@@unique([tenantId,companyId,reference])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulTrip_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+driver CompanyMembership? @relation("LH_LinehaulTrip_driver",fields:[driverMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+vehicle LinehaulVehicle? @relation("LH_LinehaulTrip_vehicle",fields:[vehicleId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+lh_LinehaulTripStop_trip LinehaulTripStop[] @relation("LH_LinehaulTripStop_trip")
+lh_LinehaulManifestParcel_trip LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_trip")
+lh_LinehaulTripOperation_trip LinehaulTripOperation[] @relation("LH_LinehaulTripOperation_trip")
+lh_LinehaulTripEvent_trip LinehaulTripEvent[] @relation("LH_LinehaulTripEvent_trip")
+lh_LinehaulStopProgress_trip LinehaulStopProgress[] @relation("LH_LinehaulStopProgress_trip")
+  LinehaulRouteSelection         LinehaulRouteSelection[]
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadMovement                     PackedLoadMovement[]
+}
+
+model LinehaulTripStop {
+  handling_HandlingPreparation_1 HandlingPreparation[] @relation("WH_New_HandlingPreparation_1")
+custodyOffers WarehouseReceiptOffer[] @relation("LH_OfferStop")
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+tripId String @db.Uuid
+sequence Int
+warehouseId String @db.Uuid
+removedAt DateTime? @db.Timestamptz(6)
+@@unique([id,tripId,tenantId,companyId])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulTripStop_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+trip LinehaulTrip @relation("LH_LinehaulTripStop_trip",fields:[tripId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+warehouse Warehouse @relation("LH_LinehaulTripStop_warehouse",fields:[tenantId,warehouseId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+lh_LinehaulManifestParcel_loadStopIdRef LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_loadStopIdRef")
+lh_LinehaulManifestParcel_unloadStopIdRef LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_unloadStopIdRef")
+lh_LinehaulStopProgress_stop LinehaulStopProgress[] @relation("LH_LinehaulStopProgress_stop")
+}
+
+model OrderLegParcel {
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+orderId String @db.Uuid
+parcelId String @db.Uuid
+legId String @db.Uuid
+ordinal Int
+predecessorId String? @db.Uuid
+@@unique([id,tenantId,companyId,orderId,parcelId])
+@@unique([tenantId,companyId,parcelId,ordinal])
+@@unique([legId,parcelId])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_OrderLegParcel_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+order Order @relation("LH_OrderLegParcel_order",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+parcel Parcel @relation("LH_OrderLegParcel_parcel",fields:[parcelId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+leg OrderLeg @relation("LH_OrderLegParcel_leg",fields:[legId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+predecessor OrderLegParcel? @relation("LH_OrderLegParcel_predecessor",fields:[predecessorId,tenantId,companyId,orderId,parcelId],references:[id,tenantId,companyId,orderId,parcelId],onDelete:NoAction,onUpdate:NoAction)
+lh_OrderLegParcel_predecessor OrderLegParcel[] @relation("LH_OrderLegParcel_predecessor")
+lh_LinehaulManifestParcel_journeyEdgeIdRef LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_journeyEdgeIdRef")
+lh_LinehaulManifestParcel_predecessorEdgeIdRef LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_predecessorEdgeIdRef")
+}
+
+model LinehaulManifestParcel {
+loadedOperationId String? @db.Uuid
+unloadedOperationId String? @db.Uuid
+@@unique([id,parcelId,orderId])
+@@unique([id,parcelId])
+loadedOperation WarehouseOperation? @relation("LH_LoadReceipt",fields:[loadedOperationId],references:[operationId],onDelete:NoAction,onUpdate:NoAction)
+unloadedOperation WarehouseOperation? @relation("LH_UnloadReceipt",fields:[unloadedOperationId],references:[operationId],onDelete:NoAction,onUpdate:NoAction)
+currentState WarehouseParcelState[] @relation("LH_CurrentManifest")
+offers WarehouseReceiptOfferParcel[] @relation("LH_OfferManifest")
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+tripId String @db.Uuid
+orderId String @db.Uuid
+parcelId String @db.Uuid
+loadStopId String @db.Uuid
+unloadStopId String @db.Uuid
+journeyEdgeId String? @db.Uuid
+predecessorEdgeId String? @db.Uuid
+orderLegId String? @db.Uuid
+publishedAt DateTime? @db.Timestamptz(6)
+allocationClosedAt DateTime? @db.Timestamptz(6)
+removedAt DateTime? @db.Timestamptz(6)
+@@unique([id,tripId,tenantId,companyId])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulManifestParcel_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+trip LinehaulTrip @relation("LH_LinehaulManifestParcel_trip",fields:[tripId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+order Order @relation("LH_LinehaulManifestParcel_order",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+parcel Parcel @relation("LH_LinehaulManifestParcel_parcel",fields:[parcelId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+loadStopIdRef LinehaulTripStop @relation("LH_LinehaulManifestParcel_loadStopIdRef",fields:[loadStopId,tripId,tenantId,companyId],references:[id,tripId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+unloadStopIdRef LinehaulTripStop @relation("LH_LinehaulManifestParcel_unloadStopIdRef",fields:[unloadStopId,tripId,tenantId,companyId],references:[id,tripId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+journeyEdgeIdRef OrderLegParcel? @relation("LH_LinehaulManifestParcel_journeyEdgeIdRef",fields:[journeyEdgeId,tenantId,companyId,orderId,parcelId],references:[id,tenantId,companyId,orderId,parcelId],onDelete:NoAction,onUpdate:NoAction)
+predecessorEdgeIdRef OrderLegParcel? @relation("LH_LinehaulManifestParcel_predecessorEdgeIdRef",fields:[predecessorEdgeId,tenantId,companyId,orderId,parcelId],references:[id,tenantId,companyId,orderId,parcelId],onDelete:NoAction,onUpdate:NoAction)
+leg OrderLeg? @relation("LH_LinehaulManifestParcel_leg",fields:[orderLegId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+  LinehaulRouteSelectionParcel LinehaulRouteSelectionParcel[]
+  @@unique([id, tripId, tenantId, companyId, orderId, parcelId], map: "Manifest_selection_identity")
+}
+
+model LinehaulTripOperation {
+  handling_LinehaulPackedLoadSelection_2 LinehaulPackedLoadSelection[] @relation("WH_New_LinehaulPackedLoadSelection_2")
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+tripId String? @db.Uuid
+actorMembershipId String @db.Uuid
+kind String
+intentHash String @db.Char(64)
+result Json
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulTripOperation_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+trip LinehaulTrip? @relation("LH_LinehaulTripOperation_trip",fields:[tripId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+actor CompanyMembership @relation("LH_LinehaulTripOperation_actor",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  LinehaulRouteSelection LinehaulRouteSelection[]
+}
+
+model LinehaulTripEvent {
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+tripId String @db.Uuid
+operationId String @db.Uuid
+actorMembershipId String @db.Uuid
+kind String
+content Json
+@@index([tenantId,companyId,tripId,createdAt])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulTripEvent_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+trip LinehaulTrip @relation("LH_LinehaulTripEvent_trip",fields:[tripId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+actor CompanyMembership @relation("LH_LinehaulTripEvent_actor",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model LinehaulStopProgress {
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+tripId String @db.Uuid
+stopId String @unique @db.Uuid
+arrivedAt DateTime? @db.Timestamptz(6)
+departedAt DateTime? @db.Timestamptz(6)
+version Int @default(0)
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulStopProgress_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+trip LinehaulTrip @relation("LH_LinehaulStopProgress_trip",fields:[tripId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+stop LinehaulTripStop @relation("LH_LinehaulStopProgress_stop",fields:[stopId,tripId,tenantId,companyId],references:[id,tripId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model LinehaulNumberCounter {
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+nextValue Int @default(1)
+@@unique([tenantId,companyId])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulNumberCounter_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model LinehaulDelegationCeiling {
+intent Json
+operatorId String
+keyFingerprint String @db.Char(64)
+delegationRole String
+baseAuthorizationVersion Int
+enabled Boolean @default(true)
+id String @id @db.Uuid
+tenantId String @db.Uuid
+companyId String @db.Uuid
+createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+membershipId String @db.Uuid
+revision Int
+profiles String[]
+warehouseIds String[] @db.Uuid
+permitFingerprint String @db.Char(64)
+acceptedAt DateTime? @db.Timestamptz(6)
+@@unique([tenantId,companyId,membershipId,revision])
+@@unique([id,tenantId,companyId])
+@@index([tenantId,companyId,id])
+
+company Organization @relation("LH_LinehaulDelegationCeiling_company",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+member CompanyMembership @relation("LH_LinehaulDelegationCeiling_member",fields:[membershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+model LinehaulAccessAction {
+ id String @id @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ actorMembershipId String @db.Uuid
+ targetMembershipId String @db.Uuid
+ proposalId String? @db.Uuid
+ action String
+ profile String
+ warehouseIds String[] @db.Uuid
+ expectedVersion Int
+ intentHash String @db.Char(64)
+ result Json
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+ company Organization @relation("LH_AccessActionCompany",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+ actor CompanyMembership @relation("LH_AccessActor",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+ target CompanyMembership @relation("LH_AccessTarget",fields:[targetMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+ grants LinehaulAccessGrant[] @relation("LH_GrantAcceptance")
+ @@unique([id,tenantId,companyId,targetMembershipId])
+ @@index([tenantId,companyId,targetMembershipId,createdAt])
+}
+model LinehaulAccessGrant {
+ id String @id @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ membershipId String @db.Uuid
+ acceptedActionId String @unique @db.Uuid
+ profile String
+ warehouseIds String[] @db.Uuid
+ authorityVersion Int
+ revokedAt DateTime? @db.Timestamptz(6)
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+ company Organization @relation("LH_AccessGrantCompany",fields:[tenantId,companyId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+ member CompanyMembership @relation("LH_AccessGrantMember",fields:[membershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+ acceptance LinehaulAccessAction @relation("LH_GrantAcceptance",fields:[acceptedActionId,tenantId,companyId,membershipId],references:[id,tenantId,companyId,targetMembershipId],onDelete:NoAction,onUpdate:NoAction)
+ @@index([tenantId,companyId,membershipId,revokedAt])
+}

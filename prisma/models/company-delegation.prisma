@@ -1,5 +1,6 @@
 // SQL also enforces fixed revisions, action attribution and append-only journals.
 model CompanyDelegationAuthority {
+  DeliveryZoneDelegationCeiling                                                       DeliveryZoneDelegationCeiling?
   membershipId String @id @db.Uuid
   userId String @db.Uuid
   tenantId String @db.Uuid
@@ -11,8 +12,10 @@ model CompanyDelegationAuthority {
   createdAt DateTime @default(now())
   member CompanyMembership @relation("DelegatorOwner", fields: [membershipId,userId,tenantId,companyId], references: [id,userId,tenantId,companyId], onDelete: Restrict, onUpdate: Restrict)
   bridge CompanyMembership @relation("DelegatorBridge", fields: [membershipId,tenantMembershipId,userId,tenantId], references: [id,tenantMembershipId,userId,tenantId], onDelete: Restrict, onUpdate: Restrict)
+  incidentCeiling WarehouseIncidentDelegationCeiling?
   invitations CompanyInvitation[]
   @@unique([membershipId,tenantId,companyId])
+  WarehouseConnectionDelegationCeiling                                                WarehouseConnectionDelegationCeiling[]
 }
 model CompanyInvitation {
   id String @id @default(dbgenerated("public.uuid_generate_v7()")) @db.Uuid
@@ -49,6 +52,8 @@ model CompanyOperationalGrant {
   role Role @relation(fields: [roleId,companyId], references: [id,companyId], onDelete: Restrict, onUpdate: Restrict)
 }
 model CompanyDelegationAction {
+  DeliveryZoneDelegationCeiling                                                   DeliveryZoneDelegationCeiling[]
+  incidentCeilings WarehouseIncidentDelegationCeiling[]
   operationId String @id @db.Uuid
   tenantId String @db.Uuid
   companyId String @db.Uuid
@@ -68,5 +73,22 @@ model CompanyDelegationAction {
   target CompanyMembership? @relation("DelegationActionTarget", fields: [targetMembershipId,tenantId,companyId], references: [id,tenantId,companyId], onDelete: Restrict, onUpdate: Restrict)
   recipient User? @relation(fields: [recipientUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   recipientTarget CompanyMembership? @relation("DelegationRecipientTarget", fields: [targetMembershipId,recipientUserId,tenantId,companyId], references: [id,userId,tenantId,companyId], onDelete: Restrict, onUpdate: Restrict, map: "CompanyDelegationAction_recipient_context_fkey")
+  @@unique([operationId,targetMembershipId,tenantId,companyId], map: "CompanyDelegationAction_incident_receipt_key")
   @@index([tenantId,companyId,createdAt], map: "CompanyDelegationAction_context_idx")
+  WarehouseConnectionDelegationCeiling_WarehouseConnectionDelegationCeiling_acceptedOperationId_membershipId_tenantId_companyIdToCompanyDelegationAction WarehouseConnectionDelegationCeiling[]  @relation("WarehouseConnectionDelegationCeiling_acceptedOperationId_membershipId_tenantId_companyIdToCompanyDelegationAction")
+  WarehouseConnectionDelegationCeiling_WarehouseConnectionDelegationCeiling_acceptedOperationIdToCompanyDelegationAction                                 WarehouseConnectionDelegationCeiling[] @relation("WarehouseConnectionDelegationCeiling_acceptedOperationIdToCompanyDelegationAction")
+}
+
+model WarehouseIncidentDelegationCeiling {
+  membershipId String @id @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  profileRevisions String[]
+  warehouseIds String[] @db.Uuid
+  acceptedOperationId String @db.Uuid
+  baseAuthorizationVersion Int
+  enabled Boolean @default(true)
+  @@unique([membershipId,tenantId,companyId],map:"WarehouseIncidentDelegationCeiling_context_key")
+  authority CompanyDelegationAuthority @relation(fields:[membershipId,tenantId,companyId],references:[membershipId,tenantId,companyId],onDelete:Restrict,onUpdate:Restrict)
+  receipt CompanyDelegationAction @relation(fields:[acceptedOperationId,membershipId,tenantId,companyId],references:[operationId,targetMembershipId,tenantId,companyId],onDelete:Restrict,onUpdate:Restrict)
 }

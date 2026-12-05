@@ -22,6 +22,7 @@ enum CashHolderType {
 }
 
 enum CashCollectionEventType {
+  offer_cancelled
   expected
   collected
   handoff

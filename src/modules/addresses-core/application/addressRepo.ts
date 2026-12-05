@@ -1,5 +1,6 @@
 import { AddressType, Prisma } from "@prisma/client";
 import prisma from "../../../config/prismaClient";
+import { coordinatePairSchema } from "../../orders-core/domain/location-input";
 import {
   CustomerAccessContext,
   customerAccessError,
@@ -113,6 +114,7 @@ export async function createAddress(context: CustomerAccessContext, dto: Address
   const customerEntityId = String(dto.customerEntityId ?? "").trim();
   if (!customerEntityId) throw customerAccessError("customerEntityId is required", 400);
   await requireOwnedCustomer(access, customerEntityId);
+  coordinatePairSchema.parse(dto);
   return prisma.address.create({
     data: {
       tenantId: access.snapshot.tenantId,
@@ -131,8 +133,14 @@ export async function updateAddress(context: CustomerAccessContext, id: string, 
     tenantId: access.snapshot.tenantId,
     customerEntity: access.customerWhere,
   };
-  const current = await prisma.address.findFirst({ where, select: { id: true } });
+  const current = await prisma.address.findFirst({ where, select: { id: true, latitude: true, longitude: true } });
   if (!current) return null;
+  if (dto.latitude !== undefined || dto.longitude !== undefined) {
+    // Both members must be written atomically; merging with a stale read could
+    // race a concurrent clear and leave a half-pair.
+    if (dto.latitude === undefined || dto.longitude === undefined) throw customerAccessError("Update both latitude and longitude together", 400);
+    coordinatePairSchema.parse(dto);
+  }
   const result = await prisma.address.updateMany({ where, data: addressData(dto) });
   if (result.count !== 1) return null;
   return findAddressById(access, id);

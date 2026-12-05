@@ -15,6 +15,8 @@ import {
 } from "../..";
 import { emitMutationInvalidation, sendError } from "../shared";
 import type { AppUser } from "../../../../types/app-user";
+import { readAssignmentOptions } from "../../read/assignment-options";
+import { readCreationCapabilities } from "../../read/creation-capabilities";
 
 function enumSchema<T extends Record<string, string>>(enumObj: T) {
   return z.enum(Object.values(enumObj) as [string, ...string[]]);
@@ -82,6 +84,11 @@ const driverStatusBodySchema = z.object({
 });
 
 const ordersRoutes: FastifyPluginAsync = async (fastify) => {
+  fastify.get("/creation-capabilities", { preHandler: fastifyAuth({ permission: "shipment.create" }) }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    try { return reply.send(await readCreationCapabilities(requireOrderActor(request.user))); }
+    catch (err) { return sendError(reply, err, "Creation readiness unavailable"); }
+  });
   fastify.post("/", {
     preHandler: fastifyAuth({ permission: "shipment.create" }),
     schema: { body: orderCreateBodySchema },
@@ -130,6 +137,17 @@ const ordersRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.send({ workloads });
     } catch (err: any) {
       return sendError(reply, err, "Failed to fetch workloads");
+    }
+  });
+
+  fastify.post("/assignment-options", {
+    preHandler: fastifyAuth({ permission: "shipment.assignCourier" }),
+  }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    try {
+      return reply.send(await readAssignmentOptions(requireOrderActor(request.user), request.body));
+    } catch (err: any) {
+      return sendError(reply, err, "Assignment drivers unavailable");
     }
   });
 

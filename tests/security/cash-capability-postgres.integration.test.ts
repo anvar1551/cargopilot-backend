@@ -937,7 +937,8 @@ it("warehouse UI HTTP: authoritative linehaul offer/acceptance/receipt and local
  await cashDenied(warehouseUiPath(),warehouseUiToken,{...dispatch,driverMembershipId:warehouseUi.driver.companyMembershipId},403);
  const offered=await cashHttp(warehouseUiPath(),warehouseUiToken,dispatch);expect(offered.status).toBe(200);expect(offered.data).toMatchObject({phase:"transport-offered",status:"at_warehouse",currentWarehouseId:warehouseUi.warehouse.id});
  const before=await graphDigest();expect((await cashHttp(warehouseUiPath(),warehouseUiToken,dispatch)).data).toEqual(offered.data);expect(await graphDigest()).toBe(before);
- expect((await cashReadUnchanged(warehouseUiPath(),warehouseUiToken)).actions).toEqual([]);
+ // Current offer recovery permits source-holder cancellation, never recipient acceptance.
+ expect((await cashReadUnchanged(warehouseUiPath(),warehouseUiToken)).actions).toEqual(['cancel-offer']);
  await physical(warehouseUi,warehouseUiLinehaul,"transport-accept");await cashReadUnchanged(warehouseUiPath(),warehouseUiToken,403);
  const dest=await enrolled(warehouseUi,{profileRevision:"operational-warehouse.v1",warehouseIds:[warehouseUi.second.id]}),token=await uiLogin(dest.accepted,dest.pass),incoming=await cashReadUnchanged(warehouseUiPath(),token);expect(incoming.actions).toEqual(["receive"]);
  const receive={operationId:randomUUID(),action:"receive",expectedEventId:incoming.custody.id,expectedUpdatedAt:incoming.updatedAt,parcelIds:incoming.parcelIds,warehouseId:warehouseUi.second.id};
@@ -946,7 +947,7 @@ it("warehouse UI HTTP: authoritative linehaul offer/acceptance/receipt and local
  const p=await cashReadUnchanged(warehouseUiPath(),token),intent={operationId:randomUUID(),action:"last-mile-offer",expectedEventId:p.custody.id,expectedUpdatedAt:p.updatedAt,parcelIds:p.parcelIds,warehouseId:warehouseUi.second.id,driverMembershipId:warehouseUi.driver.companyMembershipId};
  await cashDenied(warehouseUiPath(),token,{...intent,driverMembershipId:randomUUID()},403);
  const result=await cashHttp(warehouseUiPath(),token,intent);expect(result.status).toBe(200);expect(result.data).toMatchObject({phase:"last-mile-offered",status:"at_warehouse",currentWarehouseId:warehouseUi.second.id});
- const digest=await graphDigest();expect((await cashHttp(warehouseUiPath(),token,intent)).data).toEqual(result.data);expect(await graphDigest()).toBe(digest);expect((await cashReadUnchanged("/api/orders/custody-work?kind=warehouse",token)).items).toMatchObject([{orderId:warehouseUi.orderId,phase:"last-mile-offered"}]);expect((await cashReadUnchanged(warehouseUiPath(),token)).actions).toEqual([]);
+ const digest=await graphDigest();expect((await cashHttp(warehouseUiPath(),token,intent)).data).toEqual(result.data);expect(await graphDigest()).toBe(digest);expect((await cashReadUnchanged("/api/orders/custody-work?kind=warehouse",token)).items).toMatchObject([{orderId:warehouseUi.orderId,phase:"last-mile-offered"}]);expect((await cashReadUnchanged(warehouseUiPath(),token)).actions).toEqual(['cancel-offer']);
  await cashReadUnchanged(warehouseUiPath("custody-options")+"?kind=drivers&action=last-mile-offer",token,403);
  await physical(warehouseUi,warehouseUi.driver,"last-mile-accept");expect((await mockDb.order.findUniqueOrThrow({where:{id:warehouseUi.orderId}}))).toMatchObject({status:"out_for_delivery",currentWarehouseId:null});
 });
@@ -983,7 +984,7 @@ it("driver work UI HTTP: restricted initial discovery/preflight is read-only and
  const member=await mockDb.companyMembership.findUniqueOrThrow({where:{id:driverUi.driver.companyMembershipId},include:{scopes:true,roles:{include:{role:{include:{rolePermissions:{include:{permission:true}}}}}}}});
  expect(member.scopes).toEqual([]);const permissions=member.roles.flatMap(r=>r.role.rolePermissions.map(p=>p.permission.key));expect(permissions).not.toEqual(expect.arrayContaining(["shipment.view"]));for(const key of ["shipment.view","shipment.update","shipment.assignCourier"])expect(permissions).not.toContain(key);
  const list=await cashReadUnchanged("/api/orders/custody-work?kind=driver&limit=1",driverUiToken);expect(list.items).toMatchObject([{orderId:driverUi.orderId,phase:"pickup-assigned"}]);
- const p=await cashReadUnchanged(driverPath(),driverUiToken);expect(p.driverActions).toEqual(["pickup_in_progress"]);expect(p.proofStages).toEqual(["pickup"]);expect(p.parcels).toHaveLength(1);expect(p.operational).toMatchObject({pickupAddress:expect.any(String),dropoffAddress:expect.any(String)});expect(JSON.stringify(p)).not.toMatch(/password|token|metadata|billTo|amount/i);
+ const p=await cashReadUnchanged(driverPath(),driverUiToken);expect(p.driverActions).toEqual(["pickup_in_progress"]);expect(p.proofStages).toEqual(["pickup"]);expect(p.parcels).toHaveLength(1);expect(p.operational).toMatchObject({pickupAddress:expect.any(String),dropoffAddress:expect.any(String)});expect(JSON.stringify({...p,serviceCharge:undefined})).not.toMatch(/password|token|metadata|billTo|amount/i);expect(p.serviceCharge).toMatchObject({state:"no-collection-required",amount:"0",currency:"UZS"});
  await cashReadUnchanged(driverPath("pickup-destinations"),driverUiToken,403);
 });
 it("driver work UI HTTP: unrelated driver, foreign selected context, absent context and broad mutations fail without effects",async()=>{
@@ -1003,13 +1004,13 @@ it("driver work UI HTTP: actual permitted pickup transitions and durable PNG pic
  expect(await mockDb.proofSubmission.count({where:{orderId:driverUi.orderId,stage:"pickup",state:"confirmed"}})).toBe(1);
 });
 it("driver work UI HTTP: named bounded pickup destinations, original offer retry and conflicting intent are safe",async()=>{
- const p=await cashReadUnchanged(driverPath(),driverUiToken),page=await cashReadUnchanged(driverPath("pickup-destinations")+"?limit=1",driverUiToken);expect(page.items).toHaveLength(1);expect(page.items[0]).toEqual({id:expect.any(String),name:expect.any(String),location:expect.any(String)});expect(page.nextCursor).toBeTruthy();
+ const p=await cashReadUnchanged(driverPath(),driverUiToken),page=await cashReadUnchanged(driverPath("pickup-destinations")+"?limit=1",driverUiToken);expect(page.items).toHaveLength(1);expect(page.items[0]).toEqual({id:expect.any(String),name:expect.any(String),location:expect.any(String),recommended:false});expect(page.nextCursor).toBeTruthy();
  const next=await cashReadUnchanged(driverPath("pickup-destinations")+"?limit=1&cursor="+encodeURIComponent(page.nextCursor),driverUiToken);expect(next.items[0].id).not.toBe(page.items[0].id);await cashReadUnchanged(driverPath("pickup-destinations")+"?limit=21",driverUiToken,400);await cashReadUnchanged(driverPath("pickup-destinations")+"?limit=2&cursor="+encodeURIComponent(page.nextCursor),driverUiToken,400);
  driverUiOffer={operationId:randomUUID(),action:"pickup-offer",expectedEventId:null,expectedUpdatedAt:p.updatedAt,parcelIds:p.parcelIds,pickupTrackingId:p.pickupTrackingId,destinationWarehouseId:driverUi.warehouse.id};
  await cashDenied(driverPath("custody"),await uiLogin(driverUiOther,password),driverUiOffer,403);
  const result=await cashHttp(driverPath("custody"),driverUiToken,driverUiOffer);expect(result.status).toBe(200);const before=await graphDigest();expect((await cashHttp(driverPath("custody"),driverUiToken,driverUiOffer)).data).toEqual(result.data);expect(await graphDigest()).toBe(before);
  await cashDenied(driverPath("custody"),driverUiToken,{...driverUiOffer,destinationWarehouseId:driverUi.second.id},409);
- expect((await cashReadUnchanged(driverPath(),driverUiToken)).driverActions).toEqual([]);
+ expect((await cashReadUnchanged(driverPath(),driverUiToken)).driverActions).toEqual(["cancel-offer"]);
  await physical(driverUi,driverUi.staff,"intake",{warehouseId:driverUi.warehouse.id});await cashReadUnchanged(driverPath(),driverUiToken,403);
 });
 it("driver work UI HTTP: exact linehaul nomination accepts; wrong typed driver cannot, and destination staff receives",async()=>{
@@ -1090,3 +1091,139 @@ it("driver pickup reliability: reassignment and revoked eligibility deny even or
  await mutateCompanyDriverEligibility(mockDb,driverUi.actor,{operationId:randomUUID(),action:"revoke",membershipId:driverUi.driver.companyMembershipId,profileRevision:"local-driver.v1",reason:"Synthetic receipt revocation"});
  await cashDenied("/api/orders/driver-status",driverUiToken,pickupStartIntent,401);await unchanged(()=>updateDriverOrderStatus({...pickupStartIntent,actor:actor(driverUi.driver)}));await uiApp.close();
 });
+
+// Finite native Service Cash acceptance: fresh disposable fixtures only.
+async function nativeCashHttpApp(){
+ await uiApp?.close();uiApp=Fastify({logger:false});
+ await uiApp.register(identityRoutes,{prefix:'/api/auth',rateLimiter:{consume:async({limit,windowMs}:any)=>({allowed:true,count:1,remaining:limit-1,limit,resetAfterMs:windowMs,backend:'local'})}} as any);
+ await uiApp.register(cashActionRoutes,{prefix:'/api/orders'});await uiApp.register(warehouseCustodyRoutes,{prefix:'/api/orders'});await uiApp.ready();
+}
+it('native Service Cash HTTP: fresh sender obligation, wrong obligation/actor, exact retry and holder transitions through settlement',async()=>{
+ const g=await pricedJourney('SENDER');await nativeCashHttpApp();const driver=await uiLogin(g.driver,password),staff=await uiLogin(g.staff,g.staffPassword),checker=await uiLogin(g.clerk,g.clerkPassword);
+ const path=(suffix:string)=>`/api/orders/${g.orderId}/${suffix}`;
+ expect((await cashReadUnchanged(path('cash/preflight'),driver)).items[0].payerName).toBe('Synthetic cash payer');const p=await cashReadUnchanged(path('driver-work'),driver);expect(p.serviceCharge).toMatchObject({state:'collection-due',amount:'100',currency:'UZS',collectionParty:'SENDER',payerName:'Synthetic cash payer'});
+ await cashDenied(path('cash/collect'),driver,{operationId:randomUUID(),kind:'service_charge',obligationId:randomUUID()},409);
+ await cashDenied(path('cash/collect'),staff,{operationId:randomUUID(),kind:'service_charge',obligationId:g.price.id},403);
+ const original={operationId:randomUUID(),kind:'service_charge',obligationId:g.price.id};const collected=await cashHttp(path('cash/collect'),driver,original);expect(collected.status).toBe(200);
+ const digest=await graphDigest();expect((await cashHttp(path('cash/collect'),driver,original)).data).toEqual(collected.data);expect(await graphDigest()).toBe(digest);
+ await cashDenied(path('cash/collect'),driver,{...original,note:'Conflicting retry'},409);
+ expect((await cashReadUnchanged(path('driver-work'),driver)).serviceCharge.state).toBe('collected');
+ await warehouseOffer(g);await physical(g,g.staff,'intake',{warehouseId:g.warehouse.id});
+ const recipients=await cashReadUnchanged(path('cash/recipients')+`?warehouseId=${g.warehouse.id}`,driver);expect(recipients.items.some((r:any)=>r.membershipId===g.staff.companyMembershipId)).toBe(true);
+ const offered=await cashHttp(path('cash/handoff'),driver,{operationId:randomUUID(),kind:'service_charge',expectedEventId:collected.data.order.expectedEventId,recipientMembershipId:g.staff.companyMembershipId,recipientWarehouseId:g.warehouse.id});expect(offered.status).toBe(200);expect(offered.data.order.holderMembershipId).toBe(g.driver.companyMembershipId);
+ const acceptance={operationId:randomUUID(),kind:'service_charge',expectedEventId:collected.data.order.expectedEventId,offerId:offered.data.order.offerId};await cashDenied(path('cash/handoff/accept'),driver,acceptance,403);
+ const accepted=await cashHttp(path('cash/handoff/accept'),staff,acceptance);expect(accepted.status).toBe(200);expect(accepted.data.order.holderWarehouseId).toBe(g.warehouse.id);
+ const financeBefore={invoices:await mockDb.invoice.count(),documents:await mockDb.financeDocument.count(),journals:await mockDb.financeJournalEntry.count()};
+ const settlement={operationId:randomUUID(),kind:'service_charge',expectedEventId:accepted.data.order.expectedEventId};await cashDenied(path('cash/settle'),staff,settlement,403);
+ expect((await cashHttp(path('cash/settle'),checker,settlement)).data.order.state).toBe('settled');expect({invoices:await mockDb.invoice.count(),documents:await mockDb.financeDocument.count(),journals:await mockDb.financeJournalEntry.count()}).toEqual(financeBefore);
+},120000);
+it('native Service Cash HTTP: fresh recipient timing, delivery gate and accepted driver collection',async()=>{
+ const g=await pricedJourney('RECIPIENT');await nativeCashHttpApp();const token=await uiLogin(g.driver,password),path=(suffix:string)=>`/api/orders/${g.orderId}/${suffix}`;
+ const input={operationId:randomUUID(),kind:'service_charge',obligationId:g.price.id};await cashDenied(path('cash/collect'),token,input,409);
+ await warehouseOffer(g);await physical(g,g.staff,'intake',{warehouseId:g.warehouse.id});await physical(g,g.staff,'last-mile-offer',{warehouseId:g.warehouse.id,driverMembershipId:g.driver.companyMembershipId});await physical(g,g.driver,'last-mile-accept');
+ const preflight=await cashReadUnchanged(path('driver-work'),token);expect(preflight.serviceCharge).toMatchObject({state:'collection-due',collectionParty:'RECIPIENT',amount:'100',currency:'UZS'});
+ const proof=await deliveryProof(g);await unchanged(()=>physical(g,g.driver,'deliver',{proofSubmissionId:proof.intent.body.submissionId}));
+ const collected=await cashHttp(path('cash/collect'),token,{...input,operationId:randomUUID()});expect(collected.status).toBe(200);await physical(g,g.driver,'deliver',{proofSubmissionId:proof.intent.body.submissionId});
+},120000);
+it('native Service Cash HTTP: absent supplement, foreign order and revoked authority deny without business effects',async()=>{
+ const g=await pricedJourney(),foreign=await pricedJourney();await nativeCashHttpApp();const token=await uiLogin(g.driver,password),ordinary=await uiLogin(g.maker,g.pricingMakerPassword),path=`/api/orders/${g.orderId}/cash/collect`;
+ await cashReadUnchanged('/api/orders/cash/access',ordinary,403);await cashReadUnchanged(`/api/orders/${foreign.orderId}/cash/preflight`,token,404);
+ await revokeCashCapabilityGrant(mockDb,actor(g.checker),{operationId:randomUUID(),membershipId:g.driver.companyMembershipId,legalEntityId:g.entity.id,expectedAcceptanceId:(await acceptedCashCapability(mockDb,actor(g.driver))).acceptedOperationId,reason:'Synthetic native cash revocation'});
+ await cashReadUnchanged('/api/orders/cash/access',token,401);const fresh=await uiLogin(g.driver,password);await cashReadUnchanged('/api/orders/cash/access',fresh,403);await cashDenied(path,fresh,{operationId:randomUUID(),kind:'service_charge',obligationId:g.price.id},403);
+},120000);
+
+// Isolated recovery fixtures only: never touch the manual phone scenarios.
+import { readParcelOfferOutcome } from "../../src/modules/orders-core/read/offer-outcome";
+import { readRestrictedCashOfferOutcome } from "../../src/modules/orders-core/cash/restricted-cash.service";
+async function pendingParcel(g:any){await warehouseOffer(g);const p=await readWarehouseCustody(actor(g.driver),g.orderId);const original=await mockDb.orderCustodyAction.findUniqueOrThrow({where:{id:p.custody!.id}});return {p,original,cancel:{operationId:randomUUID(),action:'cancel-offer',expectedEventId:p.custody!.id,expectedUpdatedAt:p.updatedAt,parcelIds:p.parcelIds}};}
+it("offer recovery: pending parcel cancellation is immutable, retry-safe, scoped and permits a fresh destination",async()=>{
+ const g=await pricedJourney('RECIPIENT'),{p,original,cancel}=await pendingParcel(g);
+ expect(p.actions).toContain('cancel-offer');
+ await unchanged(()=>executeWarehouseCustody(actor(g.staff),g.orderId,cancel));
+ await unchanged(()=>executeWarehouseCustody({...actor(g.driver),companyId:randomUUID()},g.orderId,cancel));
+ await unchanged(()=>executeWarehouseCustody(actor(g.driver),g.orderId,{...cancel,warehouseId:g.warehouse.id}));
+ const cancelled=await executeWarehouseCustody(actor(g.driver),g.orderId,cancel);expect(cancelled).toMatchObject({phase:'pickup-held',status:'picked_up',currentWarehouseId:null});
+ const digest=await graphDigest();expect(await executeWarehouseCustody(actor(g.driver),g.orderId,cancel)).toEqual(cancelled);expect(await graphDigest()).toBe(digest);
+ await unchanged(()=>executeWarehouseCustody(actor(g.driver),g.orderId,{...cancel,parcelIds:[randomUUID()]}));
+ expect(await readParcelOfferOutcome(actor(g.driver),g.orderId,original.operationId)).toMatchObject({status:'cancelled',canCancel:false});
+ await unchanged(()=>readParcelOfferOutcome(actor(g.staff),g.orderId,original.operationId));
+ await unchanged(()=>physical(g,g.driver,'pickup-offer',{pickupTrackingId:original.trackingId,destinationWarehouseId:randomUUID()}));
+ const next=await readWarehouseCustody(actor(g.driver),g.orderId);await physical(g,g.driver,'pickup-offer',{pickupTrackingId:next.pickupTrackingId,destinationWarehouseId:g.warehouse.id});
+ const o=await mockDb.order.findUniqueOrThrow({where:{id:g.orderId}});expect(o).toMatchObject({assignedDriverId:g.driver.userId,currentWarehouseId:null,status:'picked_up'});
+ expect(await mockDb.cashCollection.findUniqueOrThrow({where:{orderId_kind:{orderId:g.orderId,kind:'service_charge'}}})).toMatchObject({status:'expected',currentHolderType:'none',collectedAmount:null});
+ const before=await readWarehouseCustody(actor(g.staff),g.orderId),intake={operationId:randomUUID(),action:'intake',expectedEventId:before.custody!.id,expectedUpdatedAt:before.updatedAt,parcelIds:before.parcelIds,warehouseId:g.warehouse.id};
+ const raced=await Promise.allSettled([executeWarehouseCustody(actor(g.driver),g.orderId,{...cancel,operationId:randomUUID(),expectedEventId:intake.expectedEventId,expectedUpdatedAt:intake.expectedUpdatedAt}),executeWarehouseCustody(actor(g.staff),g.orderId,intake)]);
+ expect(raced.filter(r=>r.status==='fulfilled')).toHaveLength(1);expect(raced.filter(r=>r.status==='rejected')).toHaveLength(1);
+});
+it("offer recovery: accepted parcel cannot cancel and original offering holder can read actual outcome only",async()=>{
+ const g=await pricedJourney('RECIPIENT'),{original,cancel}=await pendingParcel(g);await physical(g,g.staff,'intake',{warehouseId:g.warehouse.id});
+ await unchanged(()=>executeWarehouseCustody(actor(g.driver),g.orderId,cancel));
+ expect(await readParcelOfferOutcome(actor(g.driver),g.orderId,original.operationId)).toMatchObject({status:'accepted',currentHolderName:g.warehouse.name,canCancel:false});
+ await unchanged(()=>readWarehouseCustody(actor(g.driver),g.orderId));
+});
+it("offer recovery: cash cancel/reoffer keeps physical holder and exact amount; acceptance races cancel once",async()=>{
+ const g=await pricedJourney(),collected=await executeRestrictedCash(actor(g.driver),'collect',cashIntent(g));await warehouseOffer(g);
+ const offered=await executeRestrictedCash(actor(g.driver),'offer',cashIntent(g,{expectedEventId:collected.expectedEventId,recipientMembershipId:g.staff.companyMembershipId,recipientWarehouseId:g.warehouse.id}));
+ const cancel=cashIntent(g,{expectedEventId:offered.expectedEventId,offerId:offered.offerId});
+ await unchanged(()=>executeRestrictedCash(actor(g.staff),'cancel',cancel));await unchanged(()=>executeRestrictedCash({...actor(g.driver),companyId:randomUUID()},'cancel',cancel));
+ const withdrawn=await executeRestrictedCash(actor(g.driver),'cancel',cancel);expect(withdrawn).toMatchObject({action:'cancel',amount:'100',currency:'UZS',state:'held',holderMembershipId:g.driver.companyMembershipId,offerId:offered.offerId});expect(withdrawn.expectedEventId).not.toBe(offered.expectedEventId);
+ const digest=await graphDigest();expect(await executeRestrictedCash(actor(g.driver),'cancel',cancel)).toEqual(withdrawn);expect(await graphDigest()).toBe(digest);
+ await unchanged(()=>executeRestrictedCash(actor(g.driver),'cancel',{...cancel,note:'Changed retry'}));
+ await unchanged(()=>executeRestrictedCash(actor(g.staff),'accept',cashIntent(g,{expectedEventId:offered.expectedEventId,offerId:offered.offerId})));
+ expect(await readRestrictedCashOfferOutcome(actor(g.driver),g.orderId,offered.offerId!)).toMatchObject({status:'cancelled',canCancel:false});
+ const c=await mockDb.cashCollection.findUniqueOrThrow({where:{orderId_kind:{orderId:g.orderId,kind:'service_charge'}},include:{events:true}});expect(c).toMatchObject({status:'held',collectedAmount:100,currentHolderUserId:g.driver.userId,currentHolderWarehouseId:null});expect(c.events.filter(e=>e.eventType==='offer_cancelled')).toHaveLength(1);
+ const parcel=await mockDb.orderCustodyAction.findFirstOrThrow({where:{orderId:g.orderId},orderBy:{sequence:'desc'}});expect(parcel.phase).toBe('pickup-offered');
+ const next=await executeRestrictedCash(actor(g.driver),'offer',cashIntent(g,{expectedEventId:withdrawn.expectedEventId,recipientMembershipId:g.staff.companyMembershipId,recipientWarehouseId:g.warehouse.id}));
+ const raceCancel=cashIntent(g,{expectedEventId:next.expectedEventId,offerId:next.offerId}),acceptIntent=cashIntent(g,{expectedEventId:next.expectedEventId,offerId:next.offerId});
+ const raced=await Promise.allSettled([executeRestrictedCash(actor(g.driver),'cancel',raceCancel),executeRestrictedCash(actor(g.staff),'accept',acceptIntent)]);expect(raced.filter(r=>r.status==='fulfilled')).toHaveLength(1);
+ const resolution=await mockDb.$queryRaw<any[]>`SELECT action FROM "RestrictedCashReceipt" WHERE "transferOfferId"=${next.offerId}::uuid AND action IN ('accept','cancel')`;expect(resolution).toHaveLength(1);
+ const last=await mockDb.cashCollection.findUniqueOrThrow({where:{id:c.id}});expect(last.collectedAmount).toBe(100);expect((await mockDb.orderCustodyAction.findFirstOrThrow({where:{orderId:g.orderId},orderBy:{sequence:'desc'}})).id).toBe(parcel.id);
+});
+it("offer recovery: accepted cash cannot cancel; exact original source sees confirmed receiver and revoked source is denied",async()=>{
+ const g=await pricedJourney(),c=await executeRestrictedCash(actor(g.driver),'collect',cashIntent(g));await warehouseOffer(g);const offer=await executeRestrictedCash(actor(g.driver),'offer',cashIntent(g,{expectedEventId:c.expectedEventId,recipientMembershipId:g.staff.companyMembershipId,recipientWarehouseId:g.warehouse.id}));await executeRestrictedCash(actor(g.staff),'accept',cashIntent(g,{expectedEventId:offer.expectedEventId,offerId:offer.offerId}));
+ await unchanged(()=>executeRestrictedCash(actor(g.driver),'cancel',cashIntent(g,{expectedEventId:offer.expectedEventId,offerId:offer.offerId})));
+ expect(await readRestrictedCashOfferOutcome(actor(g.driver),g.orderId,offer.offerId!)).toMatchObject({status:'accepted',currentHolderName:g.warehouse.name,canCancel:false});
+ await unchanged(()=>readRestrictedCashOfferOutcome(actor(g.clerk),g.orderId,offer.offerId!));
+ await revokeCashCapabilityGrant(mockDb,actor(g.checker),{operationId:randomUUID(),membershipId:g.driver.companyMembershipId,legalEntityId:g.entity.id,expectedAcceptanceId:(await acceptedCashCapability(mockDb,actor(g.driver))).acceptedOperationId,reason:'Synthetic recovery revocation'});
+ await unchanged(()=>readRestrictedCashOfferOutcome(actor(g.driver),g.orderId,offer.offerId!));
+});
+
+it("offer recovery HTTP: warehouse nomination cancellation, exact source-only outcomes and separate cash cancellation",async()=>{
+ const g=await pricedJourney(),c=await executeRestrictedCash(actor(g.driver),'collect',cashIntent(g));await warehouseOffer(g);await physical(g,g.staff,'intake',{warehouseId:g.warehouse.id});
+ await physical(g,g.staff,'last-mile-offer',{warehouseId:g.warehouse.id,driverMembershipId:g.driver.companyMembershipId});
+ const p=await readWarehouseCustody(actor(g.staff),g.orderId);expect(p.actions).toContain('cancel-offer');
+ uiApp=Fastify({logger:false});await uiApp.register(identityRoutes,{prefix:'/api/auth',rateLimiter:{consume:async({limit,windowMs}:any)=>({allowed:true,count:1,remaining:limit-1,limit,resetAfterMs:windowMs,backend:'local'})}} as any);await uiApp.register(warehouseCustodyRoutes,{prefix:'/api/orders'});await uiApp.register(cashRoutes,{prefix:'/api/orders'});await uiApp.ready();
+ const staff=await uiLogin(g.staff,g.staffPassword),driver=await uiLogin(g.driver,password),path=`/api/orders/${g.orderId}`,intent={operationId:randomUUID(),action:'cancel-offer',expectedEventId:p.custody!.id,expectedUpdatedAt:p.updatedAt,parcelIds:p.parcelIds};
+ await cashReadUnchanged(`${path}/custody-offer/${randomUUID()}`,undefined,401);await cashDenied(`${path}/custody`,driver,intent,403);
+ const cancelled=await cashHttp(`${path}/custody`,staff,intent);expect(cancelled.status).toBe(200);expect(cancelled.data.phase).toBe('warehouse');const before=await graphDigest();expect((await cashHttp(`${path}/custody`,staff,intent)).data).toEqual(cancelled.data);expect(await graphDigest()).toBe(before);
+ const next=await readWarehouseCustody(actor(g.staff),g.orderId);expect(next.actions).toContain('last-mile-offer');expect((await mockDb.order.findUniqueOrThrow({where:{id:g.orderId}}))).toMatchObject({currentWarehouseId:g.warehouse.id,assignedDriverId:null});
+ const offer=await executeRestrictedCash(actor(g.driver),'offer',cashIntent(g,{expectedEventId:c.expectedEventId,recipientMembershipId:g.staff.companyMembershipId,recipientWarehouseId:g.warehouse.id}));
+ const snapshot=await cashReadUnchanged(`${path}/cash/handoff/${offer.offerId}`,driver);expect(snapshot.status).toBe('pending');await cashReadUnchanged(`${path}/cash/handoff/${offer.offerId}`,staff,403);
+ const cashCancel={operationId:randomUUID(),kind:'service_charge',expectedEventId:offer.expectedEventId,offerId:offer.offerId};await cashDenied(`${path}/cash/handoff/cancel`,staff,cashCancel,403);
+ await revokeCashCapabilityGrant(mockDb,actor(g.checker),{operationId:randomUUID(),membershipId:g.staff.companyMembershipId,legalEntityId:g.entity.id,expectedAcceptanceId:(await acceptedCashCapability(mockDb,actor(g.staff))).acceptedOperationId,reason:'Synthetic recipient revocation before source withdrawal'});
+ expect((await cashHttp(`${path}/cash/handoff/cancel`,driver,cashCancel)).status).toBe(200);
+ const read=await cashReadUnchanged(`${path}/cash/preflight`,driver);expect(read.items[0]).toMatchObject({holderMembershipId:g.driver.companyMembershipId,amount:'100.0000',offerId:null});expect(read.items[0].eligibleWarehouses.map((w:any)=>w.id)).toEqual([g.warehouse.id]);
+ await uiApp.close();
+});
+import { readReceivingScan, readReceivingReceipt } from '../../src/modules/orders-core/read/receiving-scan';
+it('bulk receiving PostgreSQL: exact scans are read-only, incomplete acceptance fails; receipts reconcile without cash writes',async()=>{
+ const g=await pricedJourney('RECIPIENT');
+ const first=await mockDb.parcel.findFirstOrThrow({where:{orderId:g.orderId}});
+ await mockDb.parcel.update({where:{id:first.id},data:{pieceTotal:2}});
+ const second=await mockDb.parcel.create({data:{orderId:g.orderId,pieceNo:2,pieceTotal:2,parcelCode:'BULK-'+randomUUID()}});
+ await warehouseOffer(g);
+ const before=await graphDigest(),scan=await readReceivingScan(actor(g.staff),{warehouseId:g.warehouse.id,barcode:first.parcelCode});
+ expect(scan).toMatchObject({parcelId:first.id,problem:null,action:'intake'});expect((scan as any).work.parcels).toHaveLength(2);expect(await graphDigest()).toBe(before);
+ expect(await readReceivingScan(actor(g.staff),{warehouseId:g.warehouse.id,barcode:second.parcelCode})).toMatchObject({parcelId:second.id});
+ expect(await readReceivingScan(actor(g.staff),{warehouseId:g.warehouse.id,barcode:'UNKNOWN-'+randomUUID()})).toMatchObject({problem:'unknown'});
+ await unchanged(()=>readReceivingScan(actor(g.driver),{warehouseId:g.warehouse.id,barcode:first.parcelCode}));
+ await unchanged(()=>readReceivingScan({...actor(g.staff),companyId:randomUUID()},{warehouseId:g.warehouse.id,barcode:first.parcelCode}));
+ const p=(scan as any).work,body={operationId:randomUUID(),action:'intake',expectedEventId:p.custody.id,expectedUpdatedAt:p.updatedAt,warehouseId:g.warehouse.id,parcelIds:p.parcelIds};
+ await unchanged(()=>executeWarehouseCustody(actor(g.staff),g.orderId,{...body,parcelIds:[first.id]}));
+ const cashBefore=JSON.stringify(await mockDb.cashCollection.findMany({where:{orderId:g.orderId},include:{events:true}}));
+ const result=await executeWarehouseCustody(actor(g.staff),g.orderId,body);expect(await executeWarehouseCustody(actor(g.staff),g.orderId,body)).toEqual(result);
+ expect(await readReceivingReceipt(actor(g.staff),g.orderId,body.operationId)).toEqual({result});
+ await unchanged(()=>readReceivingReceipt(actor(g.driver),g.orderId,body.operationId));
+ expect(await readReceivingScan(actor(g.staff),{warehouseId:g.warehouse.id,barcode:first.parcelCode})).toMatchObject({problem:'already-received'});
+ expect(JSON.stringify(await mockDb.cashCollection.findMany({where:{orderId:g.orderId},include:{events:true}}))).toBe(cashBefore);
+},180000);

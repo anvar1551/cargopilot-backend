@@ -1,3 +1,7 @@
+import { warehouseHoldSummary } from "../receiving/hold-summary";
+import { offerRecoveryAvailable, requirePendingParcelOffer } from '../domain/offer-recovery';
+import { blockLegacyReceiving,receivingInstalled } from '../receiving/guard';
+import { sessionState,authorizeParcelRead } from '../receiving/service';
 import { assertExactServiceTransition } from "../../pricing-core/repo/service-cash-basis";
 import { createHash, randomUUID } from "crypto";
 import { OrderStatus, Prisma } from "@prisma/client";
@@ -10,7 +14,7 @@ import { enqueueCargoPilotDomainEventsTx } from "../../analytics-core/infrastruc
 import { orderError, type OrderActor } from "../shared";
 import { assertDeliveryCashSettled } from "./order-status";
 
-const actions = ["pickup-offer", "intake", "dispatch", "transport-accept", "receive", "last-mile-offer", "last-mile-accept", "deliver"] as const;
+const actions = ["pickup-offer", "intake", "dispatch", "transport-accept", "receive", "last-mile-offer", "last-mile-accept", "deliver", "cancel-offer"] as const;
 const uuid = z.string().uuid().transform(v => v.toLowerCase());
 const request = z.object({ operationId: uuid, action: z.enum(actions), expectedEventId: uuid.nullable(),
   expectedUpdatedAt: z.string().datetime(), parcelIds: z.array(uuid).min(1).max(100),
@@ -22,7 +26,7 @@ const fields: Record<typeof actions[number], string[]> = {
   "pickup-offer": ["destinationWarehouseId", "pickupTrackingId"], intake: ["warehouseId"],
   dispatch: ["warehouseId", "destinationWarehouseId", "driverMembershipId", "legId"],
   "transport-accept": [], receive: ["warehouseId"], "last-mile-offer": ["warehouseId", "driverMembershipId"],
-  "last-mile-accept": [], deliver: ["proofSubmissionId"],
+  "last-mile-accept": [], deliver: ["proofSubmissionId"], "cancel-offer": [],
 };
 export const custodyPermission = (action: typeof actions[number]) => `shipment.custody.${action}`;
 function deny(message: string): never { throw orderError(message, 409); }
@@ -43,7 +47,15 @@ export async function executeWarehouseCustody(actor: OrderActor, orderId: string
   input.parcelIds.sort();
   if (new Date(input.expectedUpdatedAt).toISOString() !== input.expectedUpdatedAt) throw orderError("Exact expected timestamp required", 400);
   const hash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-  let a = await requireCustodyActor(actor, custodyPermission(input.action));
+  let permission=custodyPermission(input.action);
+  if(input.action==='cancel-offer') {
+    if(!input.expectedEventId)throw orderError('Original pending offer required',409);
+    const reader=await requireCustodyReadActor(actor),target=await prisma.orderCustodyAction.findFirst({where:{id:input.expectedEventId,orderId,tenantId:reader.tenantId!,companyId:reader.companyId!},select:{action:true}});
+    if(!input.expectedEventId||!target||!['pickup-offer','dispatch','last-mile-offer'].includes(target.action))throw orderError('Original pending offer required',409);
+    permission='shipment.custody.'+target.action;
+    if(!await offerRecoveryAvailable(prisma))throw orderError('Offer recovery schema update required',409);
+  }
+  let a = await requireCustodyActor(actor, permission);
   return prisma.$transaction(async tx => {
     await tx.$executeRawUnsafe("SET LOCAL lock_timeout = '2s'");
     await tx.$executeRawUnsafe("SET LOCAL statement_timeout = '5s'");
@@ -53,6 +65,10 @@ export async function executeWarehouseCustody(actor: OrderActor, orderId: string
       if (receipt) {
         if (receipt.orderId !== orderId || receipt.intentHash !== hash) deny("Custody operation identity conflict");
         await authorizeCustodyRetry(tx, a, receipt);
+      } else if(input.action==='cancel-offer') {
+        const base=requirePendingParcelOffer(source,a,input.expectedEventId);
+        if(base==='pickup-offer')await driver(tx,a,a.companyMembershipId!,'local',permission);
+        else if(!source.latest?.warehouseId||!a.scopes?.some(scope=>scope.scopeType==='warehouse'&&scope.scopeRefId===source.latest!.warehouseId))throw orderError('Offering warehouse scope required',403);
       } else await authorizeCustodyAction(tx, a, source, input.action);
       return { source, receipt };
     }
@@ -60,7 +76,7 @@ export async function executeWarehouseCustody(actor: OrderActor, orderId: string
     const locked = await tx.$queryRaw<Array<{id:string}>>`SELECT id FROM "Order" WHERE id=${orderId}::uuid
       AND "tenantId"=${a.tenantId}::uuid AND "ownerOrgId"=${a.companyId}::uuid FOR UPDATE`;
     if (locked.length !== 1) throw orderError("Owned custody order required", 403);
-    a = await requireCustodyActor(actor, custodyPermission(input.action));
+    a = await requireCustodyActor(actor, permission);
     const { source, receipt: retry } = await authorize();
     const authority = { actor: a };
     const order = await tx.order.findFirst({ where: ownedCustodyWhere(a, orderId), include: { parcels: { select: { id: true }, take: 101 }, cashCollections: { select: { kind: true, status: true, expectedAmount: true } } } });
@@ -68,6 +84,7 @@ export async function executeWarehouseCustody(actor: OrderActor, orderId: string
     if (input.warehouseId) await warehouse(tx, authority, input.warehouseId, true);
     if (input.destinationWarehouseId) await warehouse(tx, authority, input.destinationWarehouseId, false);
     if (retry) return retry.result;
+    await blockLegacyReceiving(tx,a,orderId);
     if (order.parcels.length > 100 || order.parcels.map(p => p.id).sort().join() !== input.parcelIds.join()) deny("Expected entire owned parcel set required");
     const previous = source.latest;
     if ((previous?.id ?? null) !== input.expectedEventId || order.updatedAt.toISOString() !== input.expectedUpdatedAt) deny("Stale custody/order state");
@@ -76,8 +93,14 @@ export async function executeWarehouseCustody(actor: OrderActor, orderId: string
     let driverUserId = previous?.driverUserId ?? null, driverMembershipId = previous?.driverMembershipId ?? null, legId = previous?.legId ?? null;
     const change: Prisma.OrderUncheckedUpdateInput = { updatedAt: nextDispatchTime(order.updatedAt) };
     switch (input.action) {
+      case 'cancel-offer': {
+        requirePendingParcelOffer(source,a,input.expectedEventId);
+        phase=previous!.phase==='pickup-offered'?'pickup-held':'warehouse';destinationWarehouseId=null;
+        if(phase==='warehouse'){driverUserId=null;driverMembershipId=null;change.assignedDriverId=null;}
+        break;
+      }
       case "pickup-offer": {
-        if (previous || order.status !== "picked_up" || order.currentWarehouseId || order.assignedDriverId !== a.id) deny("Fresh picked-up assignment required; no historical custody adoption");
+        if ((previous && previous.phase!=="pickup-held") || order.status !== "picked_up" || order.currentWarehouseId || order.assignedDriverId !== a.id) deny("Fresh picked-up assignment required; no historical custody adoption");
         await driver(tx, a, a.companyMembershipId!, "local", custodyPermission("pickup-offer"));
         const source = await tx.tracking.findFirst({ where: { id: input.pickupTrackingId!, orderId, actorId: a.id, status: "picked_up" }, select: { id: true } });
         const last = await tx.tracking.findFirst({ where: { orderId, status: { not: null } }, orderBy: [{ timestamp: "desc" }, { id: "desc" }], select: { id: true } });
@@ -154,21 +177,30 @@ export async function readWarehouseCustody(actor: OrderActor, orderId: string) {
   orderId=parsed.data;
   const a = await requireCustodyReadActor(actor);
   const source = await loadCustodySource(prisma, a, orderId);
-  await authorizeCustodyRead(prisma, a, source);
+  const installed=await receivingInstalled(prisma);
+  if(installed)await authorizeParcelRead(prisma,a,source);else await authorizeCustodyRead(prisma, a, source);
   const parcels = await prisma.parcel.findMany({ where: { orderId }, select: { id: true, parcelCode:true, pieceNo:true, pieceTotal:true }, orderBy: { id: "asc" }, take: 101 });
   if (parcels.length > 100) throw orderError("Custody parcel limit exceeded", 409);
   const latest = source.latest;
   const custody = latest ? { id: latest.id, phase: latest.phase, warehouseId: latest.warehouseId,
     destinationWarehouseId: latest.destinationWarehouseId, driverUserId: latest.driverUserId, legId: latest.legId, createdAt: latest.createdAt } : null;
-  const pickup = !latest && source.order.status === "picked_up" ? await prisma.tracking.findFirst({ where: { orderId, status: { not: null } },
+  const pickup = (!latest || latest.phase==="pickup-held") && source.order.status === "picked_up" ? await prisma.tracking.findFirst({ where: { orderId, status: { not: null } },
     orderBy: [{ timestamp: "desc" }, { id: "desc" }], select: { id: true, status: true, actorId: true } }) : null;
   const warehouses=await prisma.warehouse.findMany({where:{tenantId:a.tenantId!,id:{in:[source.order.currentWarehouseId,latest?.warehouseId,latest?.destinationWarehouseId].filter((v):v is string=>!!v)}},select:{id:true,name:true},take:3});
   const actions:string[]=[];
+  const recovery=await offerRecoveryAvailable(prisma);
+  if(recovery&&latest){try{const base=requirePendingParcelOffer(source,a,latest.id);const admitted=await requireCustodyActor(actor,'shipment.custody.'+base);if(base==='pickup-offer')await driver(prisma,admitted,admitted.companyMembershipId!,'local','shipment.custody.'+base);else if(!latest.warehouseId||!admitted.scopes?.some(s=>s.scopeType==='warehouse'&&s.scopeRefId===latest.warehouseId))throw orderError('Offering warehouse scope required',403);actions.push('cancel-offer');}catch(e){if(![403,409].includes((e as {statusCode?:number}).statusCode??0))throw e;}}
   for(const action of ["intake","receive","dispatch","last-mile-offer"]){
     const valid=action==="intake"?source.order.status==="picked_up":action==="receive"?source.order.status==="in_transit":source.order.status==="at_warehouse";
     if(!valid)continue;
     try{await authorizeCustodyAction(prisma,a,source,action);actions.push(action);}catch(error){if((error as {statusCode?:number}).statusCode!==403)throw error;}
   }
-  return { orderId, orderNumber:source.order.orderNumber,status:source.order.status,actions,warehouses,parcels,updatedAt: source.order.updatedAt.toISOString(), custody, parcelIds: parcels.map(p => p.id),
+  const namedDriver=(latest?.driverUserId??source.order.assignedDriverId)?await prisma.user.findUnique({where:{id:(latest?.driverUserId??source.order.assignedDriverId)!},select:{name:true}}):null;
+  const currentHolderName=source.order.currentWarehouseId?warehouses.find(w=>w.id===source.order.currentWarehouseId)?.name??'Warehouse name unavailable':namedDriver?.name??'Holder unavailable';
+  const offeredToName=latest?.phase==='pickup-offered'?warehouses.find(w=>w.id===latest.destinationWarehouseId)?.name??'Warehouse name unavailable':['transport-offered','last-mile-offered'].includes(latest?.phase??'')?namedDriver?.name??'Driver name unavailable':null;
+  let parcelReceiving:unknown=null;
+  if(installed){const state=await sessionState(prisma,a,orderId);if(state){parcelReceiving={version:state.session.version,completed:state.session.completed,parcels:state.parcels,partial:state.parcels.some(p=>p.warehouseId)&&state.parcels.some(p=>p.holderMembershipId)};}try{await blockLegacyReceiving(prisma,a,orderId);if(state?.session.completed)parcelReceiving=null;}catch(e){if((e as {statusCode?:number}).statusCode!==409)throw e;actions.length=0;}}
+  const incidentHolds=installed?await warehouseHoldSummary(prisma,a,[orderId],(a.scopes??[]).filter(s=>s.scopeType==="warehouse").map(s=>s.scopeRefId)):[];
+  return { incidentHolds, orderId, orderNumber:source.order.orderNumber,status:source.order.status,actions,currentHolderName:parcelReceiving?'See each parcel’s recorded holder':currentHolderName,offeredToName,offerRecoveryAvailable:recovery,warehouses,parcels,parcelReceiving,updatedAt: source.order.updatedAt.toISOString(), custody, parcelIds: parcels.map(p => p.id),
     pickupTrackingId: pickup?.status === "picked_up" && pickup.actorId === a.id ? pickup.id : null };
 }

@@ -72,6 +72,35 @@ model RolePermission {
 }
 
 model CompanyMembership {
+ individualHandlingChecks HandlingPreparedMemberCheck[] @relation("WH_MemberCheckActor")
+  handling_HandlingInspectionReview_1 HandlingInspectionReview[] @relation("WH_Inspection_HandlingInspectionReview_1")
+  handling_HandlingInspection_0 HandlingInspection[] @relation("WH_Inspection_HandlingInspection_0")
+  handling_HandlingReceiptEvidence_2 HandlingReceiptEvidence[] @relation("WH_New_HandlingReceiptEvidence_2")
+  handling_HandlingExecutionUnit_1 HandlingExecutionUnit[] @relation("WH_New_HandlingExecutionUnit_1")
+  handling_HandlingSealObservation_1 HandlingSealObservation[] @relation("WH_New_HandlingSealObservation_1")
+  handling_HandlingBatchReview_1 HandlingBatchReview[] @relation("WH_New_HandlingBatchReview_1")
+  handling_HandlingPreparation_0 HandlingPreparation[] @relation("WH_New_HandlingPreparation_0")
+  bulkSelections BulkPlanningSelection[] @relation("WH_BulkActor")
+  handling_HandlingOperation_0 HandlingOperation[] @relation("WH_HandlingOperation_0")
+  handling_PackedLoadRevision_1 PackedLoadRevision[] @relation("WH_PackedLoadRevision_1")
+  handling_HandlingEvent_2 HandlingEvent[] @relation("WH_HandlingEvent_2")
+  handling_HandlingDelegationCeiling_1 HandlingDelegationCeiling[] @relation("WH_HandlingDelegationCeiling_1")
+  handling_HandlingAccessAction_1 HandlingAccessAction[] @relation("WH_HandlingAccessAction_1")
+  handling_HandlingAccessAction_2 HandlingAccessAction[] @relation("WH_HandlingAccessAction_2")
+  handling_HandlingAccessGrant_1 HandlingAccessGrant[] @relation("WH_HandlingAccessGrant_1")
+  DeliveryCoverageEvent                                                                   DeliveryCoverageEvent[]
+  DeliveryCoverageOperation                                                               DeliveryCoverageOperation[]
+  DeliveryCoverageReview                                                                  DeliveryCoverageReview[]
+  DeliveryZoneDraft                                                                       DeliveryZoneDraft[]
+  DeliveryZoneRevision                                                                    DeliveryZoneRevision[]
+lhAccessActionsActor LinehaulAccessAction[] @relation("LH_AccessActor")
+lhAccessActionsTarget LinehaulAccessAction[] @relation("LH_AccessTarget")
+lhAccessGrants LinehaulAccessGrant[] @relation("LH_AccessGrantMember")
+linehaulOffers WarehouseReceiptOffer[] @relation("LH_OfferRecipient")
+lh_LinehaulTrip_driver LinehaulTrip[] @relation("LH_LinehaulTrip_driver")
+lh_LinehaulTripOperation_actor LinehaulTripOperation[] @relation("LH_LinehaulTripOperation_actor")
+lh_LinehaulTripEvent_actor LinehaulTripEvent[] @relation("LH_LinehaulTripEvent_actor")
+lh_LinehaulDelegationCeiling_member LinehaulDelegationCeiling[] @relation("LH_LinehaulDelegationCeiling_member")
  serviceInstructionsActor OrderServicePaymentInstruction[] @relation("ServiceInstructionActor")
  serviceInstructionsBridge OrderServicePaymentInstruction[] @relation("ServiceInstructionBridge")
   RestrictedCashReceipt_r2 RestrictedCashReceipt[] @relation("RestrictedCashReceipt_r2")
@@ -201,6 +230,27 @@ model CompanyMembership {
   @@index([tenantId, status])
   @@index([tenantMembershipId])
   @@index([branchId])
+  WarehouseEvidence                                                                       WarehouseEvidence[]
+  WarehouseIncident_WarehouseIncident_fallbackMembershipIdToCompanyMembership             WarehouseIncident[]                       @relation("WarehouseIncident_fallbackMembershipIdToCompanyMembership")
+  WarehouseIncident_WarehouseIncident_ownerMembershipIdToCompanyMembership                WarehouseIncident[]                       @relation("WarehouseIncident_ownerMembershipIdToCompanyMembership")
+  WarehouseIncident_WarehouseIncident_reporterMembershipIdToCompanyMembership             WarehouseIncident[]                       @relation("WarehouseIncident_reporterMembershipIdToCompanyMembership")
+  WarehouseIncidentEvent                                                                  WarehouseIncidentEvent[]
+  WarehouseIncidentNotice                                                                 WarehouseIncidentNotice[]
+  WarehouseOperation                                                                      WarehouseOperation[]
+  WarehouseParcelState                                                                    WarehouseParcelState[]
+  WarehousePhysicalCheck                                                                  WarehousePhysicalCheck[]
+  WarehouseReceiptOffer                                                                   WarehouseReceiptOffer[]
+  WarehouseConnectionDelegationCeiling                                                    WarehouseConnectionDelegationCeiling[]
+  WarehouseConnectionDraft                                                                WarehouseConnectionDraft[]
+  WarehouseConnectionEvent                                                                WarehouseConnectionEvent[]
+  WarehouseConnectionOperation                                                            WarehouseConnectionOperation[]
+  WarehouseConnectionReview                                                               WarehouseConnectionReview[]
+  WarehouseConnectionRevision                                                             WarehouseConnectionRevision[]
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadMovementReview                                                                PackedLoadMovementReview[]
+  PackedLoadOpening                                                                       PackedLoadOpening[]
+  PackedLoadOpeningObservation                                                            PackedLoadOpeningObservation[]
 }
 
 enum CredentialSecurityAction {

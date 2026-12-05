@@ -1,6 +1,7 @@
 import { normalizeCreationReferences, assertCreationDtoReferencePlacement } from "./creation-reference-input";
 import { assertCreationInputAuthority } from "./creation-authority";
 import { z } from "zod";
+import { locationCoordinates, completeCoordinatePair } from "./location-input";
 import {
   PaymentProvider,
   PaymentType,
@@ -40,28 +41,6 @@ const optionalIsoDateString = () =>
     .optional()
     .nullable();
 
-function normalizeLatitude(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  if (value < -90 || value > 90) return null;
-  return value;
-}
-
-function normalizeLongitude(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  if (value < -180 || value > 180) return null;
-  return value;
-}
-
-function coordsEqual(
-  aLat: number | null,
-  aLng: number | null,
-  bLat: number | null,
-  bLng: number | null,
-) {
-  if (aLat == null || aLng == null || bLat == null || bLng == null) return false;
-  return Math.abs(aLat - bLat) < 0.000001 && Math.abs(aLng - bLng) < 0.000001;
-}
-
 /**
  * Schemas
  */
@@ -71,8 +50,7 @@ export const addressSchema = z.object({
   city: z.string().optional().nullable(),
   neighborhood: z.string().optional().nullable(),
   street: z.string().optional().nullable(),
-  latitude: z.number().optional().nullable(),
-  longitude: z.number().optional().nullable(),
+  ...locationCoordinates,
   addressLine1: z.string().optional().nullable(),
   addressLine2: z.string().optional().nullable(),
   building: z.string().optional().nullable(),
@@ -81,7 +59,7 @@ export const addressSchema = z.object({
   landmark: z.string().optional().nullable(),
   postalCode: z.string().optional().nullable(),
   addressType: z.enum(["RESIDENTIAL", "BUSINESS"]).optional().nullable(),
-});
+}).superRefine(completeCoordinatePair);
 
 export const parcelInputSchema = z.object({
   weightKg: optionalNumber().refine((v) => v == null || v > 0, "Must be > 0"),
@@ -92,6 +70,7 @@ export const parcelInputSchema = z.object({
 
 export const createOrderPayloadSchema = z
   .object({
+  creationVersion: z.union([z.literal(2), z.literal(3)]).optional(),
     // ✅ allow null/undefined until you actually have customer entity
     customerEntityId: z.string().uuid().optional().nullable(),
 
@@ -158,9 +137,9 @@ export const createOrderPayloadSchema = z
 
       currency: z.string().optional().nullable(),
 
-      parcels: z.array(parcelInputSchema).optional().nullable(),
+      parcels: z.array(parcelInputSchema).min(1).max(100).optional().nullable(),
 
-      pieceTotal: optionalNumber().refine(
+      pieceTotal: optionalNumber().refine((v) => v == null || (Number.isInteger(v) && v >= 1 && v <= 100), "Parcel count must be an integer from 1 to 100").refine(
         (v) => v == null || v > 0,
         "pieceTotal must be > 0",
       ),
@@ -243,12 +222,12 @@ export const createOrderPayloadSchema = z
         shelfId: z.string().optional().nullable(),
         promoCode: z.string().optional().nullable(),
         // ✅ calls can be 0
-        numberOfCalls: optionalNumber(),
+        numberOfCalls: optionalNumber().refine(v => v == null || (Number.isInteger(v) && v >= 0), "Call count must be a nonnegative integer"),
       })
       .optional()
       .nullable(),
 
-    note: z.string().optional().nullable(),
+    note: z.string().max(2048).optional().nullable(),
 
     // Stripe: optional
     amount: optionalNumber().refine(
@@ -257,6 +236,12 @@ export const createOrderPayloadSchema = z
     ),
   })
   .superRefine((v, ctx) => {
+    if (v.shipment.parcels && v.shipment.pieceTotal != null && v.shipment.parcels.length !== v.shipment.pieceTotal) ctx.addIssue({ code: "custom", path: ["shipment", "parcels"], message: "Provide exactly one parcel row per parcel" });
+    const start = v.schedule?.plannedPickupAt;
+    for (const key of ["plannedDeliveryAt", "promiseDate"] as const) {
+      const end = v.schedule?.[key];
+      if (start && end && Date.parse(end) < Date.parse(start)) ctx.addIssue({ code: "custom", path: ["schedule", key], message: "Must be on or after planned pickup" });
+    }
     // ✅ COD validation gate (only when enabled)
     const codEnabled = v.shipment?.codEnabled ?? false;
 
@@ -305,6 +290,8 @@ export type CreateOrderPayloadDto = z.infer<typeof createOrderPayloadSchema>;
  * Repo payload (same as yours)
  */
 export type CreateOrderRepoPayload = {
+  creationVersion?: 2 | 3;
+  note?: string | null;
   pickupAddress: string;
   dropoffAddress: string;
   destinationCity?: string | null;
@@ -384,67 +371,19 @@ export async function mapCreateOrderDtoToRepoPayload(
   const references = normalizeCreationReferences({ customerEntityId: dto.customerEntityId, senderAddressId: dto.addresses.senderAddressId, receiverAddressId: dto.addresses.receiverAddressId });
   const { senderAddressId, receiverAddressId } = references;
 
-  let pickupAddress = dto.addresses.pickupAddress;
-  let dropoffAddress = dto.addresses.dropoffAddress;
-  let destinationCity =
+  const pickupAddress = dto.addresses.pickupAddress;
+  const dropoffAddress = dto.addresses.dropoffAddress;
+  const destinationCity =
     dto.addresses.destinationCity ?? dto.addresses.receiverAddress?.city ?? null;
-  const pickupLatFromSnapshot = normalizeLatitude(
-    dto.addresses.senderAddress?.latitude,
-  );
-  const pickupLngFromSnapshot = normalizeLongitude(
-    dto.addresses.senderAddress?.longitude,
-  );
-  const dropoffLatFromSnapshot = normalizeLatitude(
-    dto.addresses.receiverAddress?.latitude,
-  );
-  const dropoffLngFromSnapshot = normalizeLongitude(
-    dto.addresses.receiverAddress?.longitude,
-  );
-
-  const pickupLatFromAddressBook = null;
-  const pickupLngFromAddressBook = null;
-  const dropoffLatFromAddressBook = null;
-  const dropoffLngFromAddressBook = null;
-
-  let pickupLat =
-    senderAddressId && pickupLatFromAddressBook != null
-      ? pickupLatFromAddressBook
-      : pickupLatFromSnapshot;
-  let pickupLng =
-    senderAddressId && pickupLngFromAddressBook != null
-      ? pickupLngFromAddressBook
-      : pickupLngFromSnapshot;
-  let dropoffLat =
-    receiverAddressId && dropoffLatFromAddressBook != null
-      ? dropoffLatFromAddressBook
-      : dropoffLatFromSnapshot;
-  let dropoffLng =
-    receiverAddressId && dropoffLngFromAddressBook != null
-      ? dropoffLngFromAddressBook
-      : dropoffLngFromSnapshot;
-
-  if (
-    coordsEqual(pickupLat, pickupLng, dropoffLat, dropoffLng) &&
-    pickupAddress.trim() !== dropoffAddress.trim()
-  ) {
-    const receiverPreferredLat =
-      dropoffLatFromAddressBook ?? dropoffLatFromSnapshot;
-    const receiverPreferredLng =
-      dropoffLngFromAddressBook ?? dropoffLngFromSnapshot;
-
-    if (
-      receiverPreferredLat != null &&
-      receiverPreferredLng != null &&
-      !coordsEqual(pickupLat, pickupLng, receiverPreferredLat, receiverPreferredLng)
-    ) {
-      dropoffLat = receiverPreferredLat;
-      dropoffLng = receiverPreferredLng;
-    } else {
-      console.warn("ORDER_ADDRESS_COORDINATES_CONFLICT");
-    }
-  }
+  // Pure input mapping. Authorized saved-address pins are resolved under the
+  // creation transaction's reference locks; explicit input pins take precedence.
+  const pickupLat = dto.addresses.senderAddress?.latitude ?? null;
+  const pickupLng = dto.addresses.senderAddress?.longitude ?? null;
+  const dropoffLat = dto.addresses.receiverAddress?.latitude ?? null;
+  const dropoffLng = dto.addresses.receiverAddress?.longitude ?? null;
 
   return {
+    ...(dto.creationVersion === 2 || dto.creationVersion === 3 ? { creationVersion: dto.creationVersion, note: dto.note ?? null } : {}),
     pickupAddress,
     dropoffAddress,
     destinationCity,

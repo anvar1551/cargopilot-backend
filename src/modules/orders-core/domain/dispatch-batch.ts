@@ -1,6 +1,7 @@
 import { Prisma, OrderStatus } from "@prisma/client";
 import { orderError, normalizeBulkOrderIds } from "../shared";
 import { dispatchOrderWhere, type DispatchAuthority } from "./dispatch-authority";
+import { blockLegacyReceiving } from '../receiving/guard';
 
 export const dispatchTransactionOptions = { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, maxWait: 2000, timeout: 10000 };
 export type DispatchState = { id: string; updatedAt: Date; status: OrderStatus; assignedDriverId: string | null; currentWarehouseId: string | null };
@@ -40,6 +41,7 @@ export async function lockDispatchBatch(tx: Prisma.TransactionClient, authority:
     AND ("ownerOrgId" = ${authority.actor.companyId}::uuid OR "assignedOrgId" = ${authority.actor.companyId}::uuid)
     ORDER BY "id" FOR UPDATE`;
   if (locked.length !== ids.length) throw orderError("Some orders are no longer in scope", 409);
+  for(const id of ids)await blockLegacyReceiving(tx,authority.actor,id);
 }
 export function nextDispatchTime(previous: Date) { return new Date(Math.max(Date.now(), previous.getTime() + 1)); }
 const changedRows = Symbol("committedDispatchChanges");

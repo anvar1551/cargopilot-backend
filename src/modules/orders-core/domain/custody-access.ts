@@ -5,12 +5,12 @@ import { orderError, type OrderActor } from "../shared";
 import type { AppUser } from "../../../types/app-user";
 import { requireAcceptedDriver } from "../../identity-access/application/driver-eligibility";
 
-export async function requireCustodyActor(requested: OrderActor, permission: string): Promise<OrderActor> {
+export async function requireCustodyActor(requested: OrderActor, permission: string, tx: Prisma.TransactionClient = prisma): Promise<OrderActor> {
   if (!requested?.id || !requested.companyMembershipId || requested.membershipId !== requested.companyMembershipId ||
       !requested.companyId || !requested.tenantId || !requested.tenantMembershipId) throw orderError("Tenant-bound membership context required", 403);
   const snapshot = await loadAccessSnapshot({ userId: requested.id, membershipId: requested.companyMembershipId,
     companyMembershipId: requested.companyMembershipId, companyId: requested.companyId, tenantId: requested.tenantId,
-    tenantMembershipId: requested.tenantMembershipId, requireFresh: true, explicitScopesOnly: true });
+    tenantMembershipId: requested.tenantMembershipId, requireFresh: true, explicitScopesOnly: true }, tx);
   if (!snapshot?.permissionCodes.includes(permission)) throw orderError("Custody permission required", 403);
   return { ...snapshot, id: snapshot.userId, warehouseId: null, customerEntityId: null };
 }
@@ -86,7 +86,7 @@ export async function authorizeCustodyAction(tx: Prisma.TransactionClient, actor
   }
   const pickup = action === "pickup-offer";
   const phase = action === "transport-accept" ? "transport-offered" : action === "last-mile-accept" ? "last-mile-offered" : "last-mile";
-  if (pickup ? (!!latest || order.currentWarehouseId !== null || order.status !== "picked_up" || order.assignedDriverId !== actor.id) :
+  if (pickup ? ((!!latest && !(latest.phase==="pickup-held"&&latest.driverUserId===actor.id&&latest.driverMembershipId===actor.companyMembershipId)) || order.currentWarehouseId !== null || order.status !== "picked_up" || order.assignedDriverId !== actor.id) :
       (latest?.phase !== phase || latest.driverUserId !== actor.id || latest.driverMembershipId !== actor.companyMembershipId)) {
     throw orderError("Exact custody driver membership required", 403);
   }
@@ -95,13 +95,14 @@ export async function authorizeCustodyAction(tx: Prisma.TransactionClient, actor
 
 /** Confirmed receipts expose only that actor's original result; they never grant current order access. */
 export async function authorizeCustodyRetry(tx: Prisma.TransactionClient, actor: OrderActor, receipt: NonNullable<Source["latest"]>) {
-  if (receipt.actorUserId !== actor.id || receipt.companyMembershipId !== actor.companyMembershipId ||
+  const originalAction=receipt.action==='cancel-offer' ? (await tx.orderCustodyAction.findFirst({where:{id:receipt.previousEventId??'00000000-0000-0000-0000-000000000000',orderId:receipt.orderId,tenantId:receipt.tenantId,companyId:receipt.companyId},select:{action:true}}))?.action : receipt.action;
+  if (!originalAction || receipt.actorUserId !== actor.id || receipt.companyMembershipId !== actor.companyMembershipId ||
       receipt.tenantMembershipId !== actor.tenantMembershipId || receipt.tenantId !== actor.tenantId || receipt.companyId !== actor.companyId ||
-      !actor.permissionCodes?.includes(`shipment.custody.${receipt.action}`)) throw orderError("Custody receipt context required", 403);
-  if (["intake", "receive", "dispatch", "last-mile-offer"].includes(receipt.action)) {
+      !actor.permissionCodes?.includes(`shipment.custody.${originalAction}`)) throw orderError("Custody receipt context required", 403);
+  if (["intake", "receive", "dispatch", "last-mile-offer"].includes(originalAction??'')) {
     if (!receipt.warehouseId || !actor.scopes?.some(s => s.scopeType === "warehouse" && s.scopeRefId === receipt.warehouseId) ||
         !await tx.warehouse.findFirst({ where: { id: receipt.warehouseId, tenantId: actor.tenantId! }, select: { id: true } })) throw orderError("Original custody warehouse scope required", 403);
-  } else await requireCustodyDriver(tx, actor, actor.companyMembershipId!, receipt.action === "transport-accept" ? "linehaul" : "local", `shipment.custody.${receipt.action}`);
+  } else await requireCustodyDriver(tx, actor, actor.companyMembershipId!, originalAction === "transport-accept" ? "linehaul" : "local", `shipment.custody.${originalAction}`);
 }
 
 export async function authorizeCustodyRead(tx: Prisma.TransactionClient, actor: OrderActor, source: Source) {
@@ -111,7 +112,7 @@ export async function authorizeCustodyRead(tx: Prisma.TransactionClient, actor: 
     return;
   }
   if (source.latest?.driverUserId === actor.id && source.latest.driverMembershipId === actor.companyMembershipId) {
-    const action = source.latest.phase === "pickup-offered" ? "pickup-offer" :
+    const action = ["pickup-offered","pickup-held"].includes(source.latest.phase) ? "pickup-offer" :
       ["transport-offered", "transport"].includes(source.latest.phase) ? "transport-accept" :
       source.latest.phase === "last-mile-offered" ? "last-mile-accept" :
       ["last-mile", "delivered"].includes(source.latest.phase) ? "deliver" : null;
@@ -136,14 +137,14 @@ export async function authorizeCustodyRead(tx: Prisma.TransactionClient, actor: 
 }
 
 /** Driver-only read gate; object relationships are still checked separately. */
-export async function requireCustodyReadActor(requested: OrderActor) {
-  try { return await requireCustodyActor(requested, "shipment.view"); }
+export async function requireCustodyReadActor(requested: OrderActor, tx: Prisma.TransactionClient = prisma) {
+  try { return await requireCustodyActor(requested, "shipment.view", tx); }
   catch (error) { if ((error as {statusCode?:number}).statusCode !== 403) throw error; }
   for (const permission of ["shipment.custody.pickup-offer", "shipment.custody.transport-accept", "shipment.custody.deliver"]) {
     let actor: OrderActor;
-    try { actor = await requireCustodyActor(requested, permission); }
+    try { actor = await requireCustodyActor(requested, permission, tx); }
     catch (error) { if ((error as {statusCode?:number}).statusCode === 403) continue; throw error; }
-    await requireAcceptedDriver(prisma, { tenantId: actor.tenantId!, companyId: actor.companyId! }, actor.companyMembershipId!, undefined, permission);
+    await requireAcceptedDriver(tx, { tenantId: actor.tenantId!, companyId: actor.companyId! }, actor.companyMembershipId!, undefined, permission);
     return actor;
   }
   throw orderError("Custody read action required",403);

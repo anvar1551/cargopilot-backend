@@ -1,8 +1,5 @@
-jest.mock("../../src/modules/live-map-core/infrastructure/liveMapStore",()=>({publishLiveMapEvent:jest.fn(),readDriverLocation:jest.fn(),readDriverIdsInViewport:jest.fn(),readDriverLocations:jest.fn(),readDriverLocationsInViewport:jest.fn(),readDriverPresences:jest.fn(),touchDriverPresenceHeartbeat:jest.fn(),upsertDriverLocation:jest.fn(),upsertDriverPresence:jest.fn()}));
 import {getLiveMapSnapshot} from "../../src/modules/live-map-core/application/liveMapService";
-jest.mock("../../src/modules/live-map-core/infrastructure/selectedTelemetryStore",()=>({readSelectedPresence:jest.fn(async()=>null),readSelectedTelemetry:jest.fn(async()=>null),writeSelectedPresence:jest.fn(),writeSelectedTelemetry:jest.fn()}));
 import {getDriverPresence} from "../../src/modules/live-map-core/application/selectedDriverTelemetry";
-import {readSelectedPresence,readSelectedTelemetry} from "../../src/modules/live-map-core/infrastructure/selectedTelemetryStore";
 import {listDriversView,updateDriverProfileById} from "../../src/modules/driver-core/application/driverProfileService";
 jest.mock("../../src/config/prismaClient",()=>({__esModule:true,default:new Proxy({}, {get:(_t,name)=>{const value=(mockPrisma as any)[name];return typeof value==="function"?value.bind(mockPrisma):value;}})}));
 jest.mock("../../src/modules/orders-core/cash",()=>({buildInitialOrderCashCollections:jest.requireActual("../../src/modules/orders-core/cash/collection.shared").buildInitialOrderCashCollections}));
@@ -36,6 +33,44 @@ const memberships=fixture.companyMemberships.filter(m=>m.userId===ids.users.mult
 const actor=(m=memberships[0]):any=>({...m,id:m.userId,membershipId:m.id,companyMembershipId:m.id});
 const body=(operationId=randomUUID()):any=>({operationId,sender:{name:"Synthetic sender"},receiver:{name:"Synthetic receiver"},addresses:{pickupAddress:"Synthetic pickup",dropoffAddress:"Synthetic dropoff",senderAddress:{city:"Bremen"},receiverAddress:{city:"Hamburg"}},shipment:{serviceType:"DOOR_TO_DOOR",codEnabled:true,codAmount:100,currency:"UZS",weightKg:1},payment:{paymentType:"CASH"}});
 const roles:string[]=[];
+const baselineCoverageTest=process.env.CARGOPILOT_COVERAGE_BASELINE==="true"?it:it.skip;
+baselineCoverageTest("saved pre-installation requests and lost committed responses retain their meaning",async()=>{
+  expect((await pool.query('SELECT to_regclass(\'"OrderDeliveryCoverageDecision"\') AS id')).rows[0].id).toBeNull();
+  const pending={...body(),creationVersion:2,note:"Prepared before coverage installation"};
+  const pendingFingerprint=buildCreationRequest(actor(),pending.operationId,"order",[await mapCreateOrderDtoToRepoPayload(pending)]).fingerprint;
+  const committed={...body(),creationVersion:2,note:"Response lost before installation"};
+  const original=await createOrderForActor({user:actor(),body:committed});
+  const before=await state();
+  // Only this guarded disposable run may execute the real pending migrations.
+  const migrated=require("child_process").spawnSync(process.execPath,["node_modules/prisma/build/index.js","migrate","deploy"],{cwd:process.cwd(),env:{...process.env,DATABASE_URL:url,DIRECT_URL:url},encoding:"utf8",windowsHide:true});
+  if(migrated.status!==0)throw Error("Disposable coverage migration failed; original fixture retained");
+  const replay=await createOrderForActor({user:actor(),body:committed});
+  expect(replay.payload.order.id).toBe(original.payload.order.id);expect(await state()).toEqual(before);
+  expect(buildCreationRequest(actor(),pending.operationId,"order",[await mapCreateOrderDtoToRepoPayload(pending)]).fingerprint).toBe(pendingFingerprint);
+  const oldClient=await createOrderForActor({user:actor(),body:pending});
+  expect((await pool.query('SELECT count(*)::int n FROM "OrderDeliveryCoverageDecision" WHERE "orderId"=ANY($1::uuid[])',[[original.payload.order.id,oldClient.payload.order.id]])).rows[0].n).toBe(0);
+  const negotiated=await createOrderForActor({user:actor(),body:{...body(),creationVersion:3,note:"New negotiated coverage request"}});
+  expect((await pool.query('SELECT count(*)::int n FROM "OrderDeliveryCoverageDecision" WHERE "orderId"=$1',[negotiated.payload.order.id])).rows[0].n).toBe(1);
+});
+it("shipment dialog coverage version preserves legacy intents and committed replays",async()=>{
+  const legacy={...body(),creationVersion:2,note:"Legacy saved request"};
+  const saved=buildCreationRequest(actor(),legacy.operationId,"order",[await mapCreateOrderDtoToRepoPayload(legacy)]);
+  const before=await mockPrisma.$queryRawUnsafe<{n:number}[]>('SELECT count(*)::int n FROM "OrderDeliveryCoverageDecision"');
+  const old=await createOrderForActor({user:actor(),body:legacy});
+  expect(buildCreationRequest(actor(),legacy.operationId,"order",[await mapCreateOrderDtoToRepoPayload(legacy)]).fingerprint).toBe(saved.fingerprint);
+  expect((await mockPrisma.$queryRawUnsafe<{n:number}[]>('SELECT count(*)::int n FROM "OrderDeliveryCoverageDecision"'))[0].n).toBe(before[0].n);
+  expect((await createOrderForActor({user:actor(),body:legacy})).payload.order.id).toBe(old.payload.order.id);
+  const current={...body(),creationVersion:3,note:"Coverage-aware request"};
+  const created=await createOrderForActor({user:actor(),body:current});
+  const decisions=await mockPrisma.$queryRawUnsafe<{result:{status:string}}[]>('SELECT result FROM "OrderDeliveryCoverageDecision" WHERE "orderId"=$1::uuid',created.payload.order.id);
+  expect(decisions).toHaveLength(1);expect(decisions[0].result.status).toBe("missing_location");
+  expect((await createOrderForActor({user:actor(),body:current})).payload.order.id).toBe(created.payload.order.id);
+  expect((await mockPrisma.$queryRawUnsafe<{n:number}[]>('SELECT count(*)::int n FROM "OrderDeliveryCoverageDecision"'))[0].n).toBe(before[0].n+1);
+  await expect(createOrderForActor({user:actor(),body:{...current,creationVersion:2}})).rejects.toMatchObject({statusCode:409});
+});
+// First Prisma WASM compilation on the local test PC can exceed Jest's 5s hook budget.
+// SQL statement/lock timeouts and all business assertions remain unchanged.
+jest.setTimeout(60000);
 async function state(){
   return {intents:await mockPrisma.orderCreationIntent.count(),receipts:await mockPrisma.orderCreationReceipt.count(),orders:await mockPrisma.order.count(),parcels:await mockPrisma.parcel.count(),cash:await mockPrisma.cashCollection.count(),cashEvents:await mockPrisma.cashCollectionEvent.count(),tracking:await mockPrisma.tracking.count(),outbox:await mockPrisma.analyticsDomainEventOutbox.count(),finance:await mockPrisma.financeJournalEntry.count(),counter:(await mockPrisma.counter.findUnique({where:{key:"orderNumber"}}))?.value??null};
 }
@@ -153,7 +188,7 @@ it("driver ownership PostgreSQL selected directory excludes global classificatio
   const unrelated=fixture.users.find(user=>user.id!==ids.users.multiTenant)!;
   await mockPrisma.user.update({where:{id:unrelated.id},data:{driverType:"local"}});
   const before=await state();
-  for(const m of memberships){const result=await listDriversView(actor(m));expect(result).toHaveLength(1);expect(result[0]).toMatchObject({id:m.userId,companyMembershipId:m.id,driverType:null,warehouseId:null,warehouseIds:[],isPartial:true});expect(result[0]).not.toHaveProperty("tenantMembership");const c={userId:m.userId,tenantId:m.tenantId,tenantMembershipId:m.tenantMembershipId,companyId:m.companyId,companyMembershipId:m.id};await expect(getDriverPresence({actor:actor(m),query:{context:c}})).resolves.toMatchObject({ok:true,presence:{enabled:false}});expect(readSelectedPresence).toHaveBeenLastCalledWith(c);}
+  for(const m of memberships){const result=await listDriversView(actor(m));expect(result).toHaveLength(1);expect(result[0]).toMatchObject({id:m.userId,companyMembershipId:m.id,driverType:null,warehouseId:null,warehouseIds:[],isPartial:true});expect(result[0]).not.toHaveProperty("tenantMembership");const c={userId:m.userId,tenantId:m.tenantId,tenantMembershipId:m.tenantMembershipId,companyId:m.companyId,companyMembershipId:m.id};await expect(getDriverPresence({actor:actor(m),query:{context:c}})).rejects.toMatchObject({statusCode:409,code:"DRIVER_SHIFT_UPGRADE_REQUIRED"});}
   await expect(listDriversView(actor(),{cursor:memberships[1].id})).rejects.toMatchObject({statusCode:404});
   await expect(listDriversView(actor(),{cursor:memberships[2].id})).rejects.toMatchObject({statusCode:404});
   expect(await listDriversView(actor(),{cursor:memberships[0].id,limit:1})).toEqual([]);expect(await state()).toEqual(before);
@@ -165,10 +200,10 @@ it("driver ownership PostgreSQL foreign-role, suspended context and global profi
   await mockPrisma.rolePermission.delete({where:{id:ownGrant.id}});
   const c={userId:actor().id,tenantId:actor().tenantId,tenantMembershipId:actor().tenantMembershipId,companyId:actor().companyId,companyMembershipId:actor().companyMembershipId};
   const before=await state();const userBefore=await mockPrisma.user.findUniqueOrThrow({where:{id:actor().id},select:{driverType:true,warehouseId:true,liveLocationEnabled:true}});
-  try{await expect(getDriverPresence({actor:actor(),query:{context:c}})).rejects.toMatchObject({statusCode:403});expect(readSelectedPresence).not.toHaveBeenCalled();expect(readSelectedTelemetry).not.toHaveBeenCalled();expect(await listDriversView(actor())).toEqual([]);await expect(updateDriverProfileById(actor().id,{driverType:"linehaul"},actor())).rejects.toMatchObject({statusCode:409});expect(await mockPrisma.user.findUniqueOrThrow({where:{id:actor().id},select:{driverType:true,warehouseId:true,liveLocationEnabled:true}})).toEqual(userBefore);expect(await state()).toEqual(before);}
+  try{await expect(getDriverPresence({actor:actor(),query:{context:c}})).rejects.toMatchObject({statusCode:409,code:"DRIVER_SHIFT_UPGRADE_REQUIRED"});expect(await listDriversView(actor())).toEqual([]);await expect(updateDriverProfileById(actor().id,{driverType:"linehaul"},actor())).rejects.toMatchObject({statusCode:409});expect(await mockPrisma.user.findUniqueOrThrow({where:{id:actor().id},select:{driverType:true,warehouseId:true,liveLocationEnabled:true}})).toEqual(userBefore);expect(await state()).toEqual(before);}
   finally{await mockPrisma.rolePermission.create({data:ownGrant});await mockPrisma.membershipRole.delete({where:{id:foreignGrant.id}});}
   await mockPrisma.companyMembership.update({where:{id:memberships[0].id},data:{status:"suspended"}});
-  try{await expect(listDriversView(actor())).rejects.toMatchObject({statusCode:403});await expect(getDriverPresence({actor:actor(),query:{context:c}})).rejects.toMatchObject({statusCode:403});expect(readSelectedPresence).not.toHaveBeenCalled();expect(await state()).toEqual(before);}
+  try{await expect(listDriversView(actor())).rejects.toMatchObject({statusCode:403});await expect(getDriverPresence({actor:actor(),query:{context:c}})).rejects.toMatchObject({statusCode:409,code:"DRIVER_SHIFT_UPGRADE_REQUIRED"});expect(await state()).toEqual(before);}
   finally{await mockPrisma.companyMembership.update({where:{id:memberships[0].id},data:{status:"active"}});}
 });
 import { getAnalyticsSummaryV2, getAnalyticsTrendV2, getAnalyticsWarningsV2, getAnalyticsFinanceQueueV2 } from "../../src/modules/analytics-core/application/analyticsV2";
@@ -237,6 +272,41 @@ async function masterState() {
   return { ...await state(), orderRows: await mockPrisma.order.findMany({orderBy:{id:"asc"}}), customerRows: await mockPrisma.customerEntity.findMany({orderBy:{id:"asc"}}), addressRows: await mockPrisma.address.findMany({orderBy:{id:"asc"}}) };
 }
 const masterBody=()=>({...body(),customerEntityId:ids.customers.transAsia,addresses:{...body().addresses,senderAddressId:ids.addresses.transAsiaSender,receiverAddressId:ids.addresses.transAsiaReceiver}});
+it("shipment dialog retains committed version-one receipt identity without replaying side effects",async()=>{
+  const input={...body(),note:"Original legacy note"};const first=await createOrderForActor({user:actor(),body:input});
+  const original=await mockPrisma.orderCreationIntent.findUniqueOrThrow({where:{tenantId_operationId:{tenantId:actor().tenantId,operationId:input.operationId}}});expect(original.normalizationVersion).toBe(1);
+  const before=await state(),labelCalls=(enqueueOrderLabelJob as jest.Mock).mock.calls.length;
+  const result=await createOrderForActor({user:actor(),body:JSON.parse(JSON.stringify(input))});expect(result.payload.order.id).toBe(first.payload.order.id);expect(result.payload.creationReplay).toBe(true);expect(await state()).toEqual(before);expect((enqueueOrderLabelJob as jest.Mock).mock.calls.length).toBe(labelCalls);
+  expect(await mockPrisma.orderCreationIntent.findUniqueOrThrow({where:{id:original.id}})).toEqual(original);
+});
+it("shipment dialog creates N identities without measurements and preserves notes in the same transaction",async()=>{
+  const input={...body(),creationVersion:2,note:"Synthetic operational instruction",shipment:{serviceType:"DOOR_TO_DOOR",codEnabled:false,weightKg:7,pieceTotal:3,currency:"UZS"}};
+  input.addresses.senderAddress={...input.addresses.senderAddress,latitude:0,longitude:0,landmark:"Synthetic gate"};
+  input.addresses.receiverAddress={...input.addresses.receiverAddress,latitude:20,longitude:30};
+  const results=await Promise.all([createOrderForActor({user:actor(),body:input}),createOrderForActor({user:actor(),body:JSON.parse(JSON.stringify(input))})]);
+  expect(new Set(results.map(r=>r.payload.order.id)).size).toBe(1);
+  const order=await mockPrisma.order.findUniqueOrThrow({where:{id:results[0].payload.order.id},include:{parcels:true,trackingEvents:true}});
+  expect(order.parcels).toHaveLength(3);expect(new Set(order.parcels.map(p=>p.parcelCode)).size).toBe(3);expect(order.parcels.map(p=>p.pieceNo).sort()).toEqual([1,2,3]);
+  expect(order).toMatchObject({pickupLat:0,pickupLng:0,dropoffLat:20,dropoffLng:30,weightKg:7});
+  expect(order.trackingEvents[0].note).toContain("Synthetic operational instruction");expect(order.trackingEvents[0].note).toContain("Landmark: Synthetic gate");
+  const count=await mockPrisma.order.count();await expect(createOrderForActor({user:actor(),body:{...input,note:"Changed"}})).rejects.toMatchObject({statusCode:409});expect(await mockPrisma.order.count()).toBe(count);
+  expect(await mockPrisma.cashCollection.count({where:{orderId:order.id}})).toBe(0);
+});
+it("shipment dialog copies only authorized saved pins, explicit adjustment wins, and later master edits cannot move orders",async()=>{
+  await mockPrisma.address.update({where:{id:ids.addresses.transAsiaSender},data:{latitude:10,longitude:11}});
+  await mockPrisma.address.update({where:{id:ids.addresses.transAsiaReceiver},data:{latitude:20,longitude:21}});
+  const input={...masterBody(),creationVersion:2};const a=await createOrderForActor({user:actor(),body:input});expect(a.payload.order).toMatchObject({pickupLat:10,pickupLng:11,dropoffLat:20,dropoffLng:21});
+  const adjusted={...masterBody(),creationVersion:2};adjusted.addresses.senderAddress={latitude:0,longitude:0};const b=await createOrderForActor({user:actor(),body:adjusted});expect(b.payload.order.pickupLat).toBe(0);
+  await mockPrisma.address.update({where:{id:ids.addresses.transAsiaSender},data:{latitude:12,longitude:13}});
+  const replay=await createOrderForActor({user:actor(),body:input});expect(replay.payload.creationReplay).toBe(true);expect(replay.payload.order.pickupLat).toBe(10);
+  expect((await mockPrisma.order.findUniqueOrThrow({where:{id:b.payload.order.id}})).pickupLat).toBe(0);
+  const bad={...masterBody(),creationVersion:2};bad.addresses.senderAddressId=ids.addresses.unrelatedSender;const before=await masterState();await expect(createOrderForActor({user:actor(),body:bad})).rejects.toMatchObject({statusCode:403});expect(await masterState()).toEqual(before);
+});
+it("shipment dialog rejects malformed coordinates, explicit row mismatch and schedule before any writes",async()=>{
+  for(const extra of [{addresses:{...body().addresses,senderAddress:{latitude:0}}},{shipment:{...body().shipment,pieceTotal:3,parcels:[{}]}},{shipment:{...body().shipment,pieceTotal:101}},{schedule:{plannedPickupAt:"2026-10-27T12:00:00Z",promiseDate:"2026-10-27T11:00:00Z"}}]){
+    const before=await masterState();await expect(createOrderForActor({user:actor(),body:{...body(),creationVersion:2,...extra}})).rejects.toThrow();expect(await masterState()).toEqual(before);
+  }
+});
 it("master references native owned creation and concurrent normalized retry preserve one authorized projection",async()=>{
 const input=masterBody(),before=await masterState();const results=await Promise.all([input,{...input,customerEntityId:input.customerEntityId.toUpperCase(),addresses:{...input.addresses,senderAddressId:input.addresses.senderAddressId.toUpperCase()}}].map(body=>createOrderForActor({user:actor(),body})));
 expect(new Set(results.map(r=>r.payload.order.id)).size).toBe(1);const order=results[0].payload.order;

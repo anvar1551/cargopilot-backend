@@ -21,6 +21,24 @@ enum DriverType {
 }
 
 model Organization {
+  handling_HandlingAsset_0 HandlingAsset[] @relation("WH_HandlingAsset_0")
+  handling_PackedLoad_0 PackedLoad[] @relation("WH_PackedLoad_0")
+  handling_HandlingDelegationCeiling_0 HandlingDelegationCeiling[] @relation("WH_HandlingDelegationCeiling_0")
+  handling_HandlingAccessAction_0 HandlingAccessAction[] @relation("WH_HandlingAccessAction_0")
+  handling_HandlingAccessGrant_0 HandlingAccessGrant[] @relation("WH_HandlingAccessGrant_0")
+  DeliveryCoverageCatalog              DeliveryCoverageCatalog?
+lhAccessActions LinehaulAccessAction[] @relation("LH_AccessActionCompany")
+lhAccessGrants LinehaulAccessGrant[] @relation("LH_AccessGrantCompany")
+lh_LinehaulVehicle_company LinehaulVehicle[] @relation("LH_LinehaulVehicle_company")
+lh_LinehaulTrip_company LinehaulTrip[] @relation("LH_LinehaulTrip_company")
+lh_LinehaulTripStop_company LinehaulTripStop[] @relation("LH_LinehaulTripStop_company")
+lh_OrderLegParcel_company OrderLegParcel[] @relation("LH_OrderLegParcel_company")
+lh_LinehaulManifestParcel_company LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_company")
+lh_LinehaulTripOperation_company LinehaulTripOperation[] @relation("LH_LinehaulTripOperation_company")
+lh_LinehaulTripEvent_company LinehaulTripEvent[] @relation("LH_LinehaulTripEvent_company")
+lh_LinehaulStopProgress_company LinehaulStopProgress[] @relation("LH_LinehaulStopProgress_company")
+lh_LinehaulNumberCounter_company LinehaulNumberCounter[] @relation("LH_LinehaulNumberCounter_company")
+lh_LinehaulDelegationCeiling_company LinehaulDelegationCeiling[] @relation("LH_LinehaulDelegationCeiling_company")
   driverInvitations CompanyDriverInvitation[] @relation("DriverInvitationCompany")
   driverActions CompanyDriverAction[] @relation("DriverDelegationActionCompany")
   companyInvitations CompanyInvitation[] @relation("InvitationCompany")
@@ -87,9 +105,22 @@ model Organization {
   @@unique([tenantId, id], map: "Organization_tenant_identity_key")
   @@index([tenantId, type, isActive])
   @@index([parentOrgId])
+  WarehouseConnectionCatalog           WarehouseConnectionCatalog[]
 }
 
 model Warehouse {
+  handling_HandlingReceiptEvidence_3 HandlingReceiptEvidence[] @relation("WH_New_HandlingReceiptEvidence_3")
+  managedHandlingAssets HandlingAsset[] @relation("WH_AssetManagingWarehouse")
+  bulkSelectionOrigins BulkPlanningSelection[] @relation("WH_BulkOrigin")
+  bulkNextUnloads BulkPlanningSelectionParcel[] @relation("WH_BulkNextUnload")
+  bulkFinalWarehouses BulkPlanningSelectionParcel[] @relation("WH_BulkFinal")
+  handling_PackedLoad_2 PackedLoad[] @relation("WH_PackedLoad_2")
+  handling_PackedLoad_3 PackedLoad[] @relation("WH_PackedLoad_3")
+  handling_PackedLoadRevision_3 PackedLoadRevision[] @relation("WH_PackedLoadRevision_3")
+  handling_PackedLoadRevision_4 PackedLoadRevision[] @relation("WH_PackedLoadRevision_4")
+  DeliveryZoneDraft              DeliveryZoneDraft[]
+  DeliveryZoneRevision           DeliveryZoneRevision[]
+lh_LinehaulTripStop_warehouse LinehaulTripStop[] @relation("LH_LinehaulTripStop_warehouse")
   RestrictedCashTransferOffer_r5 RestrictedCashTransferOffer[] @relation("RestrictedCashTransferOffer_r5")
   RestrictedCashTransferOffer_r4 RestrictedCashTransferOffer[] @relation("RestrictedCashTransferOffer_r4")
   RestrictedCashState_r4 RestrictedCashState[] @relation("RestrictedCashState_r4")
@@ -122,6 +153,24 @@ model Warehouse {
   @@unique([tenantId, id], map: "Warehouse_tenant_identity_key")
   @@index([tenantId, createdAt])
   @@index([latitude, longitude])
+  WarehouseIncident              WarehouseIncident[]
+  WarehouseParcelState           WarehouseParcelState[]
+  WarehousePhysicalCheck         WarehousePhysicalCheck[]
+  WarehouseReceiptOffer          WarehouseReceiptOffer[]
+  LinehaulRouteSelection_LinehaulRouteSelection_tenantId_finalWarehouseIdToWarehouse          LinehaulRouteSelection[]        @relation("LinehaulRouteSelection_tenantId_finalWarehouseIdToWarehouse")
+  LinehaulRouteSelection_LinehaulRouteSelection_tenantId_nextUnloadWarehouseIdToWarehouse     LinehaulRouteSelection[]        @relation("LinehaulRouteSelection_tenantId_nextUnloadWarehouseIdToWarehouse")
+  LinehaulRouteSelection_LinehaulRouteSelection_tenantId_originWarehouseIdToWarehouse         LinehaulRouteSelection[]        @relation("LinehaulRouteSelection_tenantId_originWarehouseIdToWarehouse")
+  WarehouseConnectionDraft_WarehouseConnectionDraft_tenantId_fromWarehouseIdToWarehouse       WarehouseConnectionDraft[]      @relation("WarehouseConnectionDraft_tenantId_fromWarehouseIdToWarehouse")
+  WarehouseConnectionDraft_WarehouseConnectionDraft_tenantId_toWarehouseIdToWarehouse         WarehouseConnectionDraft[]      @relation("WarehouseConnectionDraft_tenantId_toWarehouseIdToWarehouse")
+  WarehouseConnectionRevision_WarehouseConnectionRevision_tenantId_fromWarehouseIdToWarehouse WarehouseConnectionRevision[]   @relation("WarehouseConnectionRevision_tenantId_fromWarehouseIdToWarehouse")
+  WarehouseConnectionRevision_WarehouseConnectionRevision_tenantId_toWarehouseIdToWarehouse   WarehouseConnectionRevision[]   @relation("WarehouseConnectionRevision_tenantId_toWarehouseIdToWarehouse")
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadMovement_PackedLoadMovement_tenantId_nextUnloadWarehouseIdToWarehouse             PackedLoadMovement[]            @relation("PackedLoadMovement_tenantId_nextUnloadWarehouseIdToWarehouse")
+  PackedLoadMovement_PackedLoadMovement_tenantId_originWarehouseIdToWarehouse                 PackedLoadMovement[]            @relation("PackedLoadMovement_tenantId_originWarehouseIdToWarehouse")
+  PackedLoadMovementReview_PackedLoadMovementReview_tenantId_nextUnloadWarehouseIdToWarehouse PackedLoadMovementReview[]      @relation("PackedLoadMovementReview_tenantId_nextUnloadWarehouseIdToWarehouse")
+  PackedLoadMovementReview_PackedLoadMovementReview_tenantId_warehouseIdToWarehouse           PackedLoadMovementReview[]      @relation("PackedLoadMovementReview_tenantId_warehouseIdToWarehouse")
+  PackedLoadOpening                                                                           PackedLoadOpening[]
 }
 
 model DriverWarehouseAccess {

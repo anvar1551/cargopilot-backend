@@ -128,6 +128,18 @@ enum RecipientUnavailableAction {
 }
 
 model Order {
+ individualHandlingChecks HandlingPreparedMemberCheck[] @relation("WH_MemberCheckOrder")
+  handling_HandlingInspectionObservation_2 HandlingInspectionObservation[] @relation("WH_Inspection_HandlingInspectionObservation_2")
+  handling_HandlingReceiptEvidence_1 HandlingReceiptEvidence[] @relation("WH_New_HandlingReceiptEvidence_1")
+  handling_HandlingPreparationParcel_2 HandlingPreparationParcel[] @relation("WH_New_HandlingPreparationParcel_2")
+  handling_HandlingPreparationScan_3 HandlingPreparationScan[] @relation("WH_New_HandlingPreparationScan_3")
+  handling_BulkPlanningSelectionRoute_1 BulkPlanningSelectionRoute[] @relation("WH_New_BulkPlanningSelectionRoute_1")
+  bulkSelectionParcels BulkPlanningSelectionParcel[] @relation("WH_BulkOrder")
+  handling_PackedLoadMember_1 PackedLoadMember[] @relation("WH_PackedLoadMember_1")
+  DeliveryCoverageReviewItem      DeliveryCoverageReviewItem[]
+  OrderDeliveryCoverageDecision   OrderDeliveryCoverageDecision[]
+lh_OrderLegParcel_order OrderLegParcel[] @relation("LH_OrderLegParcel_order")
+lh_LinehaulManifestParcel_order LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_order")
   RestrictedCashReceipt_r0 RestrictedCashReceipt[] @relation("RestrictedCashReceipt_r0")
   RestrictedCashState_r0 RestrictedCashState[] @relation("RestrictedCashState_r0")
   pickupReceipts OrderPickupReceipt[]
@@ -309,6 +321,14 @@ model Order {
   @@index([referenceId])
   @@index([ownerOrgId, status, createdAt])
   @@index([assignedOrgId, status, createdAt])
+  WarehouseEvidence            WarehouseEvidence[]
+  WarehouseOperation           WarehouseOperation[]
+  WarehousePhysicalCheck       WarehousePhysicalCheck[]
+  WarehouseReceiptSession      WarehouseReceiptSession[]
+  LinehaulRouteSelection          LinehaulRouteSelection[]
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadOpeningObservation             PackedLoadOpeningObservation[]
 }
 
 model Tracking {
@@ -367,6 +387,14 @@ model OrderAttachment {
 }
 
 model Parcel {
+ individualHandlingChecks HandlingPreparedMemberCheck[] @relation("WH_MemberCheckParcel")
+  handling_HandlingInspectionObservation_1 HandlingInspectionObservation[] @relation("WH_Inspection_HandlingInspectionObservation_1")
+  handling_HandlingPreparationParcel_1 HandlingPreparationParcel[] @relation("WH_New_HandlingPreparationParcel_1")
+  handling_HandlingPreparationScan_2 HandlingPreparationScan[] @relation("WH_New_HandlingPreparationScan_2")
+  bulkSelections BulkPlanningSelectionParcel[] @relation("WH_BulkParcel")
+  handling_PackedLoadMember_2 PackedLoadMember[] @relation("WH_PackedLoadMember_2")
+lh_OrderLegParcel_parcel OrderLegParcel[] @relation("LH_OrderLegParcel_parcel")
+lh_LinehaulManifestParcel_parcel LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_parcel")
   custodyActions OrderCustodyParcel[]
   @@unique([id, orderId], map:"Parcel_custody_order_key")
   id String @id @default(dbgenerated("public.uuid_generate_v7()")) @db.Uuid
@@ -392,6 +420,12 @@ model Parcel {
   createdAt DateTime @default(now())
 
   @@unique([orderId, pieceNo])
+  WarehouseEvidence    WarehouseEvidence[]
+  WarehouseIncident    WarehouseIncident[]
+  WarehouseParcelState WarehouseParcelState[]
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadOpeningObservation             PackedLoadOpeningObservation[]
 }
 
 model Counter {

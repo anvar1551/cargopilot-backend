@@ -1,4 +1,5 @@
 import { requireAuthorizedOrder } from "../orders-core/domain/order-access";
+import { blockLegacyReceiving } from '../orders-core/receiving/guard';
 import { requireActiveOrderOwnership } from "../orders-core/domain/worker-ownership";
 import { TransportMode } from "@prisma/client";
 import { randomUUID } from "crypto";
@@ -162,6 +163,7 @@ export async function bookCarrierForOrderLeg(input: BookCarrierForOrderLegInput)
   return db.$transaction(async (tx: any) => {
     const locked=await tx.$queryRaw`SELECT id FROM "Order" WHERE id=${input.orderId}::uuid AND "tenantId"=${input.actor.tenantId}::uuid AND "ownerOrgId"=${companyId}::uuid FOR UPDATE`;
     if(locked.length!==1) throw orderError("Selected owning company required for carrier booking",403);
+    await blockLegacyReceiving(tx,input.actor,input.orderId);
     await requireAuthorizedOrder(input.actor,input.orderId,"shipment.bookCarrier");
     if(await tx.orderCustodyAction.count({where:{orderId:input.orderId,legId:input.legId}})) throw orderError("Custody transport cannot be booked through provider mutation",409);
     const provider = await tx.integrationProvider.findFirst({
@@ -195,6 +197,7 @@ export async function bookCarrierForOrderLeg(input: BookCarrierForOrderLegInput)
         },
       },
     });
+    if (leg?.planningSource === "internal_trip") throw orderError("Internal trip legs cannot use carrier booking",409);
     if (!leg) throw orderError("Order leg not found for this order", 404);
 
     const order = leg.order;

@@ -1,0 +1,548 @@
+// Additive SQL also enforces partial indexes, deferred exact manifests and append-only guards.
+
+model HandlingAsset {
+  managingWarehouseId String @db.Uuid
+  managingWarehouse Warehouse @relation("WH_AssetManagingWarehouse",fields:[tenantId,managingWarehouseId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  barcode String
+  kind String
+  label String
+  active Boolean @default(true)
+  version Int @default(0)
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 Organization @relation("WH_HandlingAsset_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  handling_PackedLoad_1 PackedLoad[] @relation("WH_PackedLoad_1")
+  @@unique([id,tenantId,companyId])
+  @@unique([tenantId,companyId,barcode])
+}
+
+model HandlingOperation {
+ individualChecks HandlingPreparedMemberCheck[] @relation("WH_MemberCheckOperation")
+  handling_HandlingInspectionReview_2 HandlingInspectionReview[] @relation("WH_Inspection_HandlingInspectionReview_2")
+  handling_HandlingInspectionObservation_3 HandlingInspectionObservation[] @relation("WH_Inspection_HandlingInspectionObservation_3")
+  handling_HandlingSealObservation_2 HandlingSealObservation[] @relation("WH_New_HandlingSealObservation_2")
+  handling_HandlingBatchReview_2 HandlingBatchReview[] @relation("WH_New_HandlingBatchReview_2")
+  handling_HandlingPreparationParcel_4 HandlingPreparationParcel[] @relation("WH_New_HandlingPreparationParcel_4")
+  handling_HandlingPreparationParcel_3 HandlingPreparationParcel[] @relation("WH_New_HandlingPreparationParcel_3")
+  handling_HandlingPreparationScan_5 HandlingPreparationScan[] @relation("WH_New_HandlingPreparationScan_5")
+  handling_HandlingPreparationScan_4 HandlingPreparationScan[] @relation("WH_New_HandlingPreparationScan_4")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  kind String
+  intentHash String @db.Char(64)
+  intent Json
+  result Json
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 CompanyMembership @relation("WH_HandlingOperation_0", fields:[actorMembershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  handling_PackedLoadMember_3 PackedLoadMember[] @relation("WH_PackedLoadMember_3")
+  handling_PackedLoadMember_4 PackedLoadMember[] @relation("WH_PackedLoadMember_4")
+  handling_PackedLoadRevision_2 PackedLoadRevision[] @relation("WH_PackedLoadRevision_2")
+  handling_HandlingEvent_1 HandlingEvent[] @relation("WH_HandlingEvent_1")
+  @@unique([id,tenantId,companyId])
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadMovementReview                 PackedLoadMovementReview[]
+  PackedLoadOpening                        PackedLoadOpening[]
+  PackedLoadOpeningObservation             PackedLoadOpeningObservation[]
+  PackedLoadParcelLineage                  PackedLoadParcelLineage[]
+}
+
+model PackedLoad {
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  barcode String
+  kind String
+  assetId String? @db.Uuid
+  originWarehouseId String @db.Uuid
+  nextUnloadWarehouseId String @db.Uuid
+  status String @default("open")
+  version Int @default(0)
+  revisionId String? @db.Uuid
+  successorId String? @db.Uuid
+  assetReleasedAt DateTime? @db.Timestamptz(6)
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 Organization @relation("WH_PackedLoad_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation1 HandlingAsset? @relation("WH_PackedLoad_1", fields:[assetId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 Warehouse @relation("WH_PackedLoad_2", fields:[tenantId,originWarehouseId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation3 Warehouse @relation("WH_PackedLoad_3", fields:[tenantId,nextUnloadWarehouseId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation4 PackedLoad? @relation("WH_PackedLoad_4", fields:[successorId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  handling_PackedLoad_4 PackedLoad[] @relation("WH_PackedLoad_4")
+  relation5 PackedLoadRevision? @relation("WH_PackedLoad_5", fields:[revisionId,id,tenantId,companyId], references:[id,loadId,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  handling_PackedLoadMember_0 PackedLoadMember[] @relation("WH_PackedLoadMember_0")
+  handling_PackedLoadRevision_0 PackedLoadRevision[] @relation("WH_PackedLoadRevision_0")
+  handling_HandlingEvent_0 HandlingEvent[] @relation("WH_HandlingEvent_0")
+  @@unique([id,tenantId,companyId])
+  @@unique([tenantId,companyId,barcode])
+}
+
+model PackedLoadMember {
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  loadId String @db.Uuid
+  orderId String @db.Uuid
+  parcelId String @db.Uuid
+  routeBasis Json
+  addedOperationId String @db.Uuid
+  removedOperationId String? @db.Uuid
+  removedAt DateTime? @db.Timestamptz(6)
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 PackedLoad @relation("WH_PackedLoadMember_0", fields:[loadId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation1 Order @relation("WH_PackedLoadMember_1", fields:[tenantId,orderId,companyId], references:[tenantId,id,ownerOrgId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 Parcel @relation("WH_PackedLoadMember_2", fields:[parcelId,orderId], references:[id,orderId], onDelete:NoAction, onUpdate:NoAction)
+  relation3 HandlingOperation @relation("WH_PackedLoadMember_3", fields:[addedOperationId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation4 HandlingOperation? @relation("WH_PackedLoadMember_4", fields:[removedOperationId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  handling_PackedLoadRevisionParcel_1 PackedLoadRevisionParcel[] @relation("WH_PackedLoadRevisionParcel_1")
+  @@unique([id,tenantId,companyId,loadId,orderId,parcelId])
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadParcelLineage             PackedLoadParcelLineage[]
+}
+
+model PackedLoadRevision {
+  handling_HandlingInspection_2 HandlingInspection[] @relation("WH_Inspection_HandlingInspection_2")
+  handling_HandlingPreparationScan_1 HandlingPreparationScan[] @relation("WH_New_HandlingPreparationScan_1")
+  handling_LinehaulPackedLoadSelection_1 LinehaulPackedLoadSelection[] @relation("WH_New_LinehaulPackedLoadSelection_1")
+  creationTransaction Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
+  bulkSelectionParcels BulkPlanningSelectionParcel[] @relation("WH_BulkPackedRevision")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  loadId String @db.Uuid
+  loadVersion Int
+  manifestHash String @db.Char(64)
+  parcelCount Int
+  originWarehouseId String @db.Uuid
+  nextUnloadWarehouseId String @db.Uuid
+  closureMethod String
+  sealNumber String?
+  declaration String
+  actorMembershipId String @db.Uuid
+  operationId String @db.Uuid
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  handling_PackedLoad_5 PackedLoad[] @relation("WH_PackedLoad_5")
+  relation0 PackedLoad @relation("WH_PackedLoadRevision_0", fields:[loadId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_PackedLoadRevision_1", fields:[actorMembershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 HandlingOperation @relation("WH_PackedLoadRevision_2", fields:[operationId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation3 Warehouse @relation("WH_PackedLoadRevision_3", fields:[tenantId,originWarehouseId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation4 Warehouse @relation("WH_PackedLoadRevision_4", fields:[tenantId,nextUnloadWarehouseId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  handling_PackedLoadRevisionParcel_0 PackedLoadRevisionParcel[] @relation("WH_PackedLoadRevisionParcel_0")
+  @@unique([id,tenantId,companyId])
+  @@unique([id,loadId,tenantId,companyId])
+  @@unique([loadId,loadVersion])
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  PackedLoadMovement                     PackedLoadMovement[]
+  PackedLoadMovementReview               PackedLoadMovementReview[]
+  PackedLoadOpening                      PackedLoadOpening[]
+}
+
+model PackedLoadRevisionParcel {
+  revisionId String @db.Uuid
+  loadId String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  memberId String @db.Uuid
+  orderId String @db.Uuid
+  parcelId String @db.Uuid
+  routeBasis Json
+  relation0 PackedLoadRevision @relation("WH_PackedLoadRevisionParcel_0", fields:[revisionId,loadId,tenantId,companyId], references:[id,loadId,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation1 PackedLoadMember @relation("WH_PackedLoadRevisionParcel_1", fields:[memberId,tenantId,companyId,loadId,orderId,parcelId], references:[id,tenantId,companyId,loadId,orderId,parcelId], onDelete:NoAction, onUpdate:NoAction)
+  @@id([revisionId,parcelId])
+}
+
+model HandlingEvent {
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  loadId String? @db.Uuid
+  operationId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  kind String
+  content Json
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 PackedLoad? @relation("WH_HandlingEvent_0", fields:[loadId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation1 HandlingOperation @relation("WH_HandlingEvent_1", fields:[operationId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 CompanyMembership @relation("WH_HandlingEvent_2", fields:[actorMembershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+}
+
+model HandlingDelegationCeiling {
+  intent Json
+  operatorId String
+  keyFingerprint String @db.Char(64)
+  delegationRole String
+  baseAuthorizationVersion Int
+  enabled Boolean @default(true)
+  id String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  membershipId String @db.Uuid
+  revision Int
+  profiles String[]
+  warehouseIds String[] @db.Uuid
+  permitFingerprint String @db.Char(64)
+  acceptedAt DateTime? @db.Timestamptz(6)
+  relation0 Organization @relation("WH_HandlingDelegationCeiling_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_HandlingDelegationCeiling_1", fields:[membershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  @@id([id])
+  @@unique([tenantId,companyId,membershipId,revision])
+  @@unique([id,tenantId,companyId])
+}
+
+model HandlingAccessAction {
+  id String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  targetMembershipId String @db.Uuid
+  proposalId String? @db.Uuid
+  action String
+  profile String
+  warehouseIds String[] @db.Uuid
+  expectedVersion Int
+  intentHash String @db.Char(64)
+  result Json
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 Organization @relation("WH_HandlingAccessAction_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_HandlingAccessAction_1", fields:[actorMembershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 CompanyMembership @relation("WH_HandlingAccessAction_2", fields:[targetMembershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  handling_HandlingAccessGrant_2 HandlingAccessGrant[] @relation("WH_HandlingAccessGrant_2")
+  @@id([id])
+  @@unique([id,tenantId,companyId,targetMembershipId])
+}
+
+model HandlingAccessGrant {
+  id String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  membershipId String @db.Uuid
+  acceptedActionId String @db.Uuid
+  profile String
+  warehouseIds String[] @db.Uuid
+  authorityVersion Int
+  revokedAt DateTime? @db.Timestamptz(6)
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 Organization @relation("WH_HandlingAccessGrant_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_HandlingAccessGrant_1", fields:[membershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 HandlingAccessAction @relation("WH_HandlingAccessGrant_2", fields:[acceptedActionId,tenantId,companyId,membershipId], references:[id,tenantId,companyId,targetMembershipId], onDelete:NoAction, onUpdate:NoAction)
+  @@id([id])
+  @@unique([acceptedActionId])
+}
+
+model BulkPlanningSelection {
+  id String @id @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  originWarehouseId String @db.Uuid
+  previousId String? @db.Uuid
+  filters Json
+  basisHash String @db.Char(64)
+  parcelCount Int
+  creationTransaction Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
+  createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  actor CompanyMembership @relation("WH_BulkActor", fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  origin Warehouse @relation("WH_BulkOrigin",fields:[tenantId,originWarehouseId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+  previous BulkPlanningSelection? @relation("WH_BulkPrevious",fields:[previousId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  successors BulkPlanningSelection[] @relation("WH_BulkPrevious")
+  items BulkPlanningSelectionParcel[]
+  routes BulkPlanningSelectionRoute[] @relation("WH_New_BulkRouteSelection")
+  @@unique([id,tenantId,companyId])
+  @@index([tenantId,companyId,actorMembershipId,id],map:"BulkSelection_actor")
+}
+model BulkPlanningSelectionParcel {
+  selectionId String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  orderId String @db.Uuid
+  parcelId String @db.Uuid
+  nextUnloadWarehouseId String @db.Uuid
+  finalWarehouseId String @db.Uuid
+  included Boolean
+  packedRevisionId String? @db.Uuid
+  route BulkPlanningSelectionRoute @relation("WH_New_BulkParcelRoute",fields:[selectionId,orderId,tenantId,companyId],references:[selectionId,orderId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  selection BulkPlanningSelection @relation(fields:[selectionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  order Order @relation("WH_BulkOrder",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+  parcel Parcel @relation("WH_BulkParcel",fields:[parcelId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+  nextUnload Warehouse @relation("WH_BulkNextUnload",fields:[tenantId,nextUnloadWarehouseId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+  final Warehouse @relation("WH_BulkFinal",fields:[tenantId,finalWarehouseId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+  packedRevision PackedLoadRevision? @relation("WH_BulkPackedRevision",fields:[packedRevisionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  @@id([selectionId,parcelId])
+  @@index([tenantId,companyId,selectionId,included,nextUnloadWarehouseId,parcelId],map:"BulkSelection_contents")
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  movementId                                                                                                        String?                    @db.Uuid
+  movementVersion                                                                                                   Int?
+  PackedLoadMovement_BulkPlanningSelectionParcel_movementId_packedRevisionId_tenantId_companyIdToPackedLoadMovement PackedLoadMovement?        @relation("BulkPlanningSelectionParcel_movementId_packedRevisionId_tenantId_companyIdToPackedLoadMovement", fields: [movementId, packedRevisionId, tenantId, companyId], references: [id, revisionId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "BulkParcel_exact_movement_revision")
+  PackedLoadMovement_BulkPlanningSelectionParcel_movementId_tenantId_companyIdToPackedLoadMovement                  PackedLoadMovement?        @relation("BulkPlanningSelectionParcel_movementId_tenantId_companyIdToPackedLoadMovement", fields: [movementId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "BulkParcel_movement")
+}
+
+model BulkPlanningSelectionRoute {
+ pathWarehouseIds String[] @db.Uuid
+  items BulkPlanningSelectionParcel[] @relation("WH_New_BulkParcelRoute")
+  selectionId String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  orderId String @db.Uuid
+  routeBasis Json
+  @@id([selectionId,orderId])
+  @@unique([selectionId,orderId,tenantId,companyId])
+  relation0 BulkPlanningSelection @relation("WH_New_BulkRouteSelection",fields:[selectionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 Order @relation("WH_New_BulkPlanningSelectionRoute_1",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model LinehaulPackedLoadSelection {
+  @@index([tenantId,companyId,tripId,tripVersion],map:"PackedSelection_trip")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  tripId String @db.Uuid
+  tripVersion Int
+  loadId String @db.Uuid
+  revisionId String @db.Uuid
+  operationId String @db.Uuid
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([tripId,tripVersion,loadId])
+  relation0 LinehaulTrip @relation("WH_New_LinehaulPackedLoadSelection_0",fields:[tripId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 PackedLoadRevision @relation("WH_New_LinehaulPackedLoadSelection_1",fields:[revisionId,loadId,tenantId,companyId],references:[id,loadId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 LinehaulTripOperation @relation("WH_New_LinehaulPackedLoadSelection_2",fields:[operationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  movementId         String?               @db.Uuid
+  movementVersion    Int?
+  PackedLoadMovement PackedLoadMovement?   @relation(fields: [movementId, loadId, revisionId, tenantId, companyId], references: [id, loadId, revisionId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "PackedSelection_movement")
+}
+
+model HandlingPreparation {
+  @@index([tenantId,companyId,actorMembershipId,status,id],map:"HandlingPreparation_actor")
+  handling_HandlingBatchReview_0 HandlingBatchReview[] @relation("WH_New_HandlingBatchReview_0")
+  handling_HandlingPreparationScan_0 HandlingPreparationScan[] @relation("WH_New_HandlingPreparationScan_0")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  tripId String @db.Uuid
+  stopId String @db.Uuid
+  kind String
+  version Int @default(0)
+  status String @default("open")
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([id,tenantId,companyId])
+  relation0 CompanyMembership @relation("WH_New_HandlingPreparation_0",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 LinehaulTripStop @relation("WH_New_HandlingPreparation_1",fields:[stopId,tripId,tenantId,companyId],references:[id,tripId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  movementAware                      Boolean                   @default(false)
+}
+
+model HandlingPreparationScan {
+ individualChecks HandlingPreparedMemberCheck[] @relation("WH_MemberCheckScan")
+  handling_HandlingInspection_1 HandlingInspection[] @relation("WH_Inspection_HandlingInspection_1")
+  handling_HandlingSealObservation_0 HandlingSealObservation[] @relation("WH_New_HandlingSealObservation_0")
+  handling_HandlingPreparationParcel_0 HandlingPreparationParcel[] @relation("WH_New_HandlingPreparationParcel_0")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  preparationId String @db.Uuid
+  loadRevisionId String? @db.Uuid
+  looseParcelId String? @db.Uuid
+  looseOrderId String? @db.Uuid
+  addedOperationId String @db.Uuid
+  removedOperationId String? @db.Uuid
+  removedAt DateTime? @db.Timestamptz(6)
+  creationTransaction Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([id,preparationId,tenantId,companyId])
+  relation0 HandlingPreparation @relation("WH_New_HandlingPreparationScan_0",fields:[preparationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 PackedLoadRevision? @relation("WH_New_HandlingPreparationScan_1",fields:[loadRevisionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 Parcel? @relation("WH_New_HandlingPreparationScan_2",fields:[looseParcelId,looseOrderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+  relation3 Order? @relation("WH_New_HandlingPreparationScan_3",fields:[tenantId,looseOrderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+  relation4 HandlingOperation @relation("WH_New_HandlingPreparationScan_4",fields:[addedOperationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation5 HandlingOperation? @relation("WH_New_HandlingPreparationScan_5",fields:[removedOperationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+
+  // Onward movement/opening relations; existing relationships remain unchanged.
+  movementId                                                                                                  String?                       @db.Uuid
+  PackedLoadMovement_HandlingPreparationScan_movementId_loadRevisionId_tenantId_companyIdToPackedLoadMovement PackedLoadMovement?           @relation("HandlingPreparationScan_movementId_loadRevisionId_tenantId_companyIdToPackedLoadMovement", fields: [movementId, loadRevisionId, tenantId, companyId], references: [id, revisionId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "PreparationScan_exact_movement_revision")
+  PackedLoadMovement_HandlingPreparationScan_movementId_tenantId_companyIdToPackedLoadMovement                PackedLoadMovement?           @relation("HandlingPreparationScan_movementId_tenantId_companyIdToPackedLoadMovement", fields: [movementId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "PreparationScan_movement")
+}
+
+model HandlingPreparationParcel {
+  preparationId String @db.Uuid
+  scanId String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  orderId String @db.Uuid
+  parcelId String @db.Uuid
+  addedOperationId String @db.Uuid
+  removedOperationId String? @db.Uuid
+  removedAt DateTime? @db.Timestamptz(6)
+  @@id([scanId,parcelId])
+  relation0 HandlingPreparationScan @relation("WH_New_HandlingPreparationParcel_0",fields:[scanId,preparationId,tenantId,companyId],references:[id,preparationId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 Parcel @relation("WH_New_HandlingPreparationParcel_1",fields:[parcelId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 Order @relation("WH_New_HandlingPreparationParcel_2",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+  relation3 HandlingOperation @relation("WH_New_HandlingPreparationParcel_3",fields:[addedOperationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation4 HandlingOperation? @relation("WH_New_HandlingPreparationParcel_4",fields:[removedOperationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingBatchReview {
+  basisHash String @db.Char(64)
+  handling_HandlingExecutionUnit_0 HandlingExecutionUnit[] @relation("WH_New_HandlingExecutionUnit_0")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  preparationId String @db.Uuid
+  preparationVersion Int
+  actorMembershipId String @db.Uuid
+  basis Json
+  operationId String @db.Uuid
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([id,tenantId,companyId])
+  relation0 HandlingPreparation @relation("WH_New_HandlingBatchReview_0",fields:[preparationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_New_HandlingBatchReview_1",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 HandlingOperation @relation("WH_New_HandlingBatchReview_2",fields:[operationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingSealObservation {
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  preparationId String @db.Uuid
+  scanId String @db.Uuid
+  preparationVersion Int
+  observedSeal String?
+  condition String
+  actorMembershipId String @db.Uuid
+  operationId String @db.Uuid
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([preparationId,preparationVersion,scanId])
+  relation0 HandlingPreparationScan @relation("WH_New_HandlingSealObservation_0",fields:[scanId,preparationId,tenantId,companyId],references:[id,preparationId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_New_HandlingSealObservation_1",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 HandlingOperation @relation("WH_New_HandlingSealObservation_2",fields:[operationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingExecutionUnit {
+  intentHash String @db.Char(64)
+  handling_HandlingReceiptEvidence_0 HandlingReceiptEvidence[] @relation("WH_New_HandlingReceiptEvidence_0")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  reviewId String @db.Uuid
+  ordinal Int
+  actorMembershipId String @db.Uuid
+  confirmationOperationId String @db.Uuid
+  intent Json
+  result Json
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([id,tenantId,companyId])
+  @@unique([reviewId,ordinal])
+  relation0 HandlingBatchReview @relation("WH_New_HandlingExecutionUnit_0",fields:[reviewId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_New_HandlingExecutionUnit_1",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingReceiptEvidence {
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  unitId String @db.Uuid
+  orderId String @db.Uuid
+  warehouseId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  sessionVersion Int
+  parcelModes Json
+  declaration String
+  consumedBy String? @db.Uuid @unique
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 HandlingExecutionUnit @relation("WH_New_HandlingReceiptEvidence_0",fields:[unitId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 Order @relation("WH_New_HandlingReceiptEvidence_1",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 CompanyMembership @relation("WH_New_HandlingReceiptEvidence_2",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation3 Warehouse @relation("WH_New_HandlingReceiptEvidence_3",fields:[tenantId,warehouseId],references:[tenantId,id],onDelete:NoAction,onUpdate:NoAction)
+  relation4 WarehouseOperation? @relation("WH_New_HandlingReceiptEvidence_4",fields:[consumedBy],references:[operationId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingInspection {
+  handling_HandlingInspectionReview_0 HandlingInspectionReview[] @relation("WH_Inspection_HandlingInspectionReview_0")
+  handling_HandlingInspectionObservation_0 HandlingInspectionObservation[] @relation("WH_Inspection_HandlingInspectionObservation_0")
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  preparationId String @db.Uuid
+  scanId String @db.Uuid
+  revisionId String @db.Uuid
+  version Int @default(0)
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([id,tenantId,companyId])
+  @@unique([preparationId,scanId])
+  relation0 CompanyMembership @relation("WH_Inspection_HandlingInspection_0",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 HandlingPreparationScan @relation("WH_Inspection_HandlingInspection_1",fields:[scanId,preparationId,tenantId,companyId],references:[id,preparationId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 PackedLoadRevision @relation("WH_Inspection_HandlingInspection_2",fields:[revisionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingInspectionObservation {
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  inspectionId String @db.Uuid
+  version Int
+  orderId String @db.Uuid
+  parcelId String @db.Uuid
+  found Boolean
+  damaged Boolean
+  placement String
+  notes String
+  evidenceIds String[] @db.Uuid @default([])
+  operationId String @db.Uuid
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([inspectionId,version,parcelId])
+  relation0 HandlingInspection @relation("WH_Inspection_HandlingInspectionObservation_0",fields:[inspectionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 Parcel @relation("WH_Inspection_HandlingInspectionObservation_1",fields:[parcelId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 Order @relation("WH_Inspection_HandlingInspectionObservation_2",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+  relation3 HandlingOperation @relation("WH_Inspection_HandlingInspectionObservation_3",fields:[operationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingInspectionReview {
+  id String @db.Uuid @id
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  inspectionId String @db.Uuid
+  version Int
+  actorMembershipId String @db.Uuid
+  basisHash String @db.Char(64)
+  findings Json
+  caseSetup Json?
+  sealEvidenceIds String[] @db.Uuid @default([])
+  declaration String
+  operationId String @db.Uuid
+  creationTransaction Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  @@unique([id,tenantId,companyId])
+  @@unique([inspectionId,version])
+  relation0 HandlingInspection @relation("WH_Inspection_HandlingInspectionReview_0",fields:[inspectionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation1 CompanyMembership @relation("WH_Inspection_HandlingInspectionReview_1",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+  relation2 HandlingOperation @relation("WH_Inspection_HandlingInspectionReview_2",fields:[operationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+}
+
+model HandlingPreparedMemberCheck {
+ id String @id @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ preparationId String @db.Uuid
+ scanId String @db.Uuid
+ parcelId String @db.Uuid
+ orderId String @db.Uuid
+ actorMembershipId String @db.Uuid
+ operationId String @db.Uuid
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+ scan HandlingPreparationScan @relation("WH_MemberCheckScan",fields:[scanId,preparationId,tenantId,companyId],references:[id,preparationId,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+ parcel Parcel @relation("WH_MemberCheckParcel",fields:[parcelId,orderId],references:[id,orderId],onDelete:NoAction,onUpdate:NoAction)
+ order Order @relation("WH_MemberCheckOrder",fields:[tenantId,orderId,companyId],references:[tenantId,id,ownerOrgId],onDelete:NoAction,onUpdate:NoAction)
+ actor CompanyMembership @relation("WH_MemberCheckActor",fields:[actorMembershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+ operation HandlingOperation @relation("WH_MemberCheckOperation",fields:[operationId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:NoAction,onUpdate:NoAction)
+ @@index([tenantId,companyId,preparationId,scanId,parcelId,createdAt(sort:Desc)],map:"HandlingMemberCheck_latest")
+}

@@ -1,0 +1,216 @@
+// SQL owns workflow checks, effective uniqueness, history and commit guards.
+model LinehaulRouteSelection {
+  id                                                                         String                         @id @db.Uuid
+  tenantId                                                                   String                         @db.Uuid
+  companyId                                                                  String                         @db.Uuid
+  tripId                                                                     String                         @db.Uuid
+  tripVersion                                                                Int
+  orderId                                                                    String                         @db.Uuid
+  coverageDecisionId                                                         String                         @db.Uuid
+  originWarehouseId                                                          String                         @db.Uuid
+  finalWarehouseId                                                           String                         @db.Uuid
+  nextUnloadWarehouseId                                                      String                         @db.Uuid
+  policyVersion                                                              Int
+  networkBasisHash                                                           String
+  basisHash                                                                  String
+  basis                                                                      Json
+  operationId                                                                String                         @db.Uuid
+  createdAt                                                                  DateTime                       @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  OrderDeliveryCoverageDecision                                              OrderDeliveryCoverageDecision  @relation(fields: [coverageDecisionId, tenantId, companyId, orderId], references: [id, tenantId, companyId, orderId], onDelete: NoAction, onUpdate: NoAction)
+  LinehaulTripOperation                                                      LinehaulTripOperation          @relation(fields: [operationId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_LinehaulRouteSelection_tenantId_finalWarehouseIdToWarehouse      Warehouse                      @relation("LinehaulRouteSelection_tenantId_finalWarehouseIdToWarehouse", fields: [tenantId, finalWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_LinehaulRouteSelection_tenantId_nextUnloadWarehouseIdToWarehouse Warehouse                      @relation("LinehaulRouteSelection_tenantId_nextUnloadWarehouseIdToWarehouse", fields: [tenantId, nextUnloadWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  Order                                                                      Order                          @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_LinehaulRouteSelection_tenantId_originWarehouseIdToWarehouse     Warehouse                      @relation("LinehaulRouteSelection_tenantId_originWarehouseIdToWarehouse", fields: [tenantId, originWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  LinehaulTrip                                                               LinehaulTrip                   @relation(fields: [tripId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  LinehaulRouteSelectionEdge                                                 LinehaulRouteSelectionEdge[]
+  LinehaulRouteSelectionParcel                                               LinehaulRouteSelectionParcel[]
+
+  @@unique([id, tenantId, companyId])
+  @@unique([id, tripId, tenantId, companyId, orderId])
+  @@index([tenantId, companyId, tripId, tripVersion], map: "LinehaulRouteSelection_context")
+}
+
+model LinehaulRouteSelectionEdge {
+  selectionId                 String                      @db.Uuid
+  tenantId                    String                      @db.Uuid
+  companyId                   String                      @db.Uuid
+  sequence                    Int
+  revisionId                  String                      @db.Uuid
+  LinehaulRouteSelection      LinehaulRouteSelection      @relation(fields: [selectionId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionRevision WarehouseConnectionRevision @relation(fields: [tenantId, companyId, revisionId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([selectionId, sequence])
+  @@unique([selectionId, revisionId])
+  @@index([tenantId, companyId, revisionId], map: "LinehaulRouteSelectionEdge_revision")
+}
+
+model LinehaulRouteSelectionParcel {
+  selectionId            String                 @db.Uuid
+  tripId                 String                 @db.Uuid
+  tenantId               String                 @db.Uuid
+  companyId              String                 @db.Uuid
+  orderId                String                 @db.Uuid
+  parcelId               String                 @db.Uuid
+  manifestParcelId       String                 @unique @db.Uuid
+  LinehaulManifestParcel LinehaulManifestParcel @relation(fields: [manifestParcelId, tripId, tenantId, companyId, orderId, parcelId], references: [id, tripId, tenantId, companyId, orderId, parcelId], onDelete: NoAction, onUpdate: NoAction)
+  LinehaulRouteSelection LinehaulRouteSelection @relation(fields: [selectionId, tripId, tenantId, companyId, orderId], references: [id, tripId, tenantId, companyId, orderId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([selectionId, parcelId])
+}
+
+model WarehouseConnection {
+  id                                                                                                                  String                        @id @db.Uuid
+  tenantId                                                                                                            String                        @db.Uuid
+  companyId                                                                                                           String                        @db.Uuid
+  activeRevisionId                                                                                                    String?                       @db.Uuid
+  createdAt                                                                                                           DateTime                      @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  WarehouseConnectionCatalog                                                                                          WarehouseConnectionCatalog    @relation(fields: [tenantId, companyId], references: [tenantId, companyId], onUpdate: NoAction)
+  WarehouseConnectionRevision_WarehouseConnection_tenantId_companyId_id_activeRevisionIdToWarehouseConnectionRevision WarehouseConnectionRevision?  @relation("WarehouseConnection_tenantId_companyId_id_activeRevisionIdToWarehouseConnectionRevision", fields: [tenantId, companyId, id, activeRevisionId], references: [tenantId, companyId, connectionId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionDraft                                                                                            WarehouseConnectionDraft[]
+  WarehouseConnectionEvent                                                                                            WarehouseConnectionEvent[]
+  WarehouseConnectionReview                                                                                           WarehouseConnectionReview[]
+  WarehouseConnectionRevision_WarehouseConnectionRevision_tenantId_companyId_connectionIdToWarehouseConnection        WarehouseConnectionRevision[] @relation("WarehouseConnectionRevision_tenantId_companyId_connectionIdToWarehouseConnection")
+
+  @@unique([tenantId, companyId, id])
+}
+
+model WarehouseConnectionCatalog {
+  tenantId                     String                         @db.Uuid
+  companyId                    String                         @db.Uuid
+  generation                   Int                            @default(0)
+  updatedAt                    DateTime                       @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  WarehouseConnection          WarehouseConnection[]
+  Organization                 Organization                   @relation(fields: [tenantId, companyId], references: [tenantId, id], onUpdate: NoAction)
+  WarehouseConnectionOperation WarehouseConnectionOperation[]
+
+  @@id([tenantId, companyId])
+}
+
+model WarehouseConnectionDelegationCeiling {
+  membershipId                                                                                                                              String                     @id @db.Uuid
+  tenantId                                                                                                                                  String                     @db.Uuid
+  companyId                                                                                                                                 String                     @db.Uuid
+  profileRevisions                                                                                                                          String[]
+  warehouseIds                                                                                                                              String[]                   @db.Uuid
+  acceptedOperationId                                                                                                                       String                     @db.Uuid
+  baseAuthorizationVersion                                                                                                                  Int
+  enabled                                                                                                                                   Boolean
+  CompanyDelegationAuthority                                                                                                                CompanyDelegationAuthority @relation(fields: [membershipId, tenantId, companyId], references: [membershipId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "ConnectionCeiling_authority_context")
+  CompanyDelegationAction_WarehouseConnectionDelegationCeiling_acceptedOperationId_membershipId_tenantId_companyIdToCompanyDelegationAction CompanyDelegationAction    @relation("WarehouseConnectionDelegationCeiling_acceptedOperationId_membershipId_tenantId_companyIdToCompanyDelegationAction", fields: [acceptedOperationId, membershipId, tenantId, companyId], references: [operationId, targetMembershipId, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "ConnectionCeiling_receipt_context")
+  CompanyDelegationAction_WarehouseConnectionDelegationCeiling_acceptedOperationIdToCompanyDelegationAction                                 CompanyDelegationAction    @relation("WarehouseConnectionDelegationCeiling_acceptedOperationIdToCompanyDelegationAction", fields: [acceptedOperationId], references: [operationId], onDelete: NoAction, onUpdate: NoAction)
+  CompanyMembership                                                                                                                         CompanyMembership          @relation(fields: [membershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "WarehouseConnectionDelegation_membershipId_tenantId_compan_fkey")
+}
+
+model WarehouseConnectionDraft {
+  connectionId                                                           String                       @id @db.Uuid
+  tenantId                                                               String                       @db.Uuid
+  companyId                                                              String                       @db.Uuid
+  version                                                                Int
+  baseRevisionId                                                         String?                      @db.Uuid
+  action                                                                 String
+  fromWarehouseId                                                        String                       @db.Uuid
+  toWarehouseId                                                          String                       @db.Uuid
+  serviceTypes                                                           String[]
+  transportMode                                                          TransportMode                @default(road)
+  reason                                                                 String                       @default("")
+  actorMembershipId                                                      String                       @db.Uuid
+  updatedAt                                                              DateTime                     @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership                                                      CompanyMembership            @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionRevision                                            WarehouseConnectionRevision? @relation(fields: [tenantId, companyId, connectionId, baseRevisionId], references: [tenantId, companyId, connectionId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnection                                                    WarehouseConnection          @relation(fields: [tenantId, companyId, connectionId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_WarehouseConnectionDraft_tenantId_fromWarehouseIdToWarehouse Warehouse                    @relation("WarehouseConnectionDraft_tenantId_fromWarehouseIdToWarehouse", fields: [tenantId, fromWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_WarehouseConnectionDraft_tenantId_toWarehouseIdToWarehouse   Warehouse                    @relation("WarehouseConnectionDraft_tenantId_toWarehouseIdToWarehouse", fields: [tenantId, toWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model WarehouseConnectionEvent {
+  id                           String                       @id @db.Uuid
+  tenantId                     String                       @db.Uuid
+  companyId                    String                       @db.Uuid
+  connectionId                 String                       @db.Uuid
+  operationId                  String                       @db.Uuid
+  actorMembershipId            String                       @db.Uuid
+  kind                         String
+  content                      Json
+  createdAt                    DateTime                     @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership            CompanyMembership            @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnection          WarehouseConnection          @relation(fields: [tenantId, companyId, connectionId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionOperation WarehouseConnectionOperation @relation(fields: [tenantId, companyId, operationId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([tenantId, companyId, connectionId, createdAt, id], map: "WarehouseConnectionEvent_context")
+}
+
+model WarehouseConnectionOperation {
+  id                          String                        @id @db.Uuid
+  tenantId                    String                        @db.Uuid
+  companyId                   String                        @db.Uuid
+  actorMembershipId           String                        @db.Uuid
+  kind                        String
+  intentHash                  String
+  result                      Json
+  createdAt                   DateTime                      @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  WarehouseConnectionEvent    WarehouseConnectionEvent[]
+  CompanyMembership           CompanyMembership             @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionCatalog  WarehouseConnectionCatalog    @relation(fields: [tenantId, companyId], references: [tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionReview   WarehouseConnectionReview[]
+  WarehouseConnectionRevision WarehouseConnectionRevision[]
+
+  @@unique([tenantId, companyId, id])
+}
+
+model WarehouseConnectionReview {
+  id                                                                                                                                String                        @id @db.Uuid
+  tenantId                                                                                                                          String                        @db.Uuid
+  companyId                                                                                                                         String                        @db.Uuid
+  connectionId                                                                                                                      String                        @db.Uuid
+  draftVersion                                                                                                                      Int
+  generation                                                                                                                        Int
+  baseRevisionId                                                                                                                    String?                       @db.Uuid
+  candidate                                                                                                                         Json
+  basisHash                                                                                                                         String
+  summary                                                                                                                           Json
+  actorMembershipId                                                                                                                 String                        @db.Uuid
+  operationId                                                                                                                       String                        @db.Uuid
+  createdAt                                                                                                                         DateTime                      @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership                                                                                                                 CompanyMembership             @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionRevision_WarehouseConnectionReview_tenantId_companyId_connectionId_baseRevisionIdToWarehouseConnectionRevision WarehouseConnectionRevision?  @relation("WarehouseConnectionReview_tenantId_companyId_connectionId_baseRevisionIdToWarehouseConnectionRevision", fields: [tenantId, companyId, connectionId, baseRevisionId], references: [tenantId, companyId, connectionId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnection                                                                                                               WarehouseConnection           @relation(fields: [tenantId, companyId, connectionId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionOperation                                                                                                      WarehouseConnectionOperation  @relation(fields: [tenantId, companyId, operationId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionRevision_WarehouseConnectionRevision_tenantId_companyId_reviewIdToWarehouseConnectionReview                    WarehouseConnectionRevision[] @relation("WarehouseConnectionRevision_tenantId_companyId_reviewIdToWarehouseConnectionReview")
+
+  @@unique([tenantId, companyId, id])
+  @@index([tenantId, companyId, connectionId, id], map: "WarehouseConnectionReview_context")
+}
+
+model WarehouseConnectionRevision {
+  id                                                                                                                              String                       @id @db.Uuid
+  tenantId                                                                                                                        String                       @db.Uuid
+  companyId                                                                                                                       String                       @db.Uuid
+  connectionId                                                                                                                    String                       @db.Uuid
+  generation                                                                                                                      Int
+  action                                                                                                                          String
+  fromWarehouseId                                                                                                                 String                       @db.Uuid
+  toWarehouseId                                                                                                                   String                       @db.Uuid
+  serviceTypes                                                                                                                    String[]
+  transportMode                                                                                                                   TransportMode                @default(road)
+  reason                                                                                                                          String
+  reviewId                                                                                                                        String                       @db.Uuid
+  operationId                                                                                                                     String                       @db.Uuid
+  actorMembershipId                                                                                                               String                       @db.Uuid
+  createdAt                                                                                                                       DateTime                     @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  LinehaulRouteSelectionEdge                                                                                                      LinehaulRouteSelectionEdge[]
+  WarehouseConnection_WarehouseConnection_tenantId_companyId_id_activeRevisionIdToWarehouseConnectionRevision                     WarehouseConnection[]         @relation("WarehouseConnection_tenantId_companyId_id_activeRevisionIdToWarehouseConnectionRevision")
+  WarehouseConnectionDraft                                                                                                        WarehouseConnectionDraft[]
+  WarehouseConnectionReview_WarehouseConnectionReview_tenantId_companyId_connectionId_baseRevisionIdToWarehouseConnectionRevision WarehouseConnectionReview[]  @relation("WarehouseConnectionReview_tenantId_companyId_connectionId_baseRevisionIdToWarehouseConnectionRevision")
+  CompanyMembership                                                                                                               CompanyMembership            @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnection_WarehouseConnectionRevision_tenantId_companyId_connectionIdToWarehouseConnection                            WarehouseConnection          @relation("WarehouseConnectionRevision_tenantId_companyId_connectionIdToWarehouseConnection", fields: [tenantId, companyId, connectionId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionOperation                                                                                                    WarehouseConnectionOperation @relation(fields: [tenantId, companyId, operationId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  WarehouseConnectionReview_WarehouseConnectionRevision_tenantId_companyId_reviewIdToWarehouseConnectionReview                    WarehouseConnectionReview    @relation("WarehouseConnectionRevision_tenantId_companyId_reviewIdToWarehouseConnectionReview", fields: [tenantId, companyId, reviewId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_WarehouseConnectionRevision_tenantId_fromWarehouseIdToWarehouse                                                       Warehouse                    @relation("WarehouseConnectionRevision_tenantId_fromWarehouseIdToWarehouse", fields: [tenantId, fromWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse_WarehouseConnectionRevision_tenantId_toWarehouseIdToWarehouse                                                         Warehouse                    @relation("WarehouseConnectionRevision_tenantId_toWarehouseIdToWarehouse", fields: [tenantId, toWarehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([tenantId, companyId, connectionId, id])
+  @@unique([tenantId, companyId, generation])
+  @@unique([tenantId, companyId, id])
+  @@index([tenantId, companyId, fromWarehouseId, toWarehouseId], map: "WarehouseConnectionRevision_endpoints")
+}

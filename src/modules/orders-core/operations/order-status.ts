@@ -18,6 +18,7 @@ import {
 import { OrderActor, orderError } from "../shared";
 
 import { requireDispatchAuthority, dispatchOrderWhere, type DispatchAuthority } from "../domain/dispatch-authority";
+import { blockLegacyReceiving } from '../receiving/guard';
 
 import { parseDispatchBatch, requireExpectedDispatchState, lockDispatchBatch, nextDispatchTime, withDispatchChanges, dispatchTransactionOptions } from "../domain/dispatch-batch";
 
@@ -512,6 +513,7 @@ export async function updateDriverOrderStatus(args: {
       WHERE "id" = ${orderId}::uuid AND "tenantId" = ${actor.tenantId}::uuid
         AND ("ownerOrgId" = ${actor.companyId}::uuid OR "assignedOrgId" = ${actor.companyId}::uuid) FOR UPDATE`;
     if (locked.length !== 1) throw orderError("Order is no longer in scope", 409);
+    await blockLegacyReceiving(tx,actor,orderId);
     authority = await resolve(actor,tx);
     actor = authority.actor;
     const order = await tx.order.findFirst({...stateQuery,where:dispatchOrderWhere(authority,[orderId])});

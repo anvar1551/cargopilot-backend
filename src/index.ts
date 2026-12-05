@@ -1,3 +1,7 @@
+import linehaulRoutes from "./modules/linehaul-core/routes";
+import warehouseHandlingRoutes from "./modules/warehouse-handling/routes";
+import deliveryZoneRoutes from "./modules/delivery-zones/routes";
+import warehouseConnectionRoutes,{routePreviewRoutes} from "./modules/warehouse-connections/routes";
 import "dotenv/config";
 import Fastify from "fastify";
 import fastifyCors from "@fastify/cors";
@@ -16,6 +20,7 @@ import { startAnalyticsWarmupLoop } from "./modules/analytics-core/application/a
 import { startAnalyticsOutboxPublisher } from "./modules/analytics-core/infrastructure/analyticsOutboxPublisher";
 import { analyticsConfig } from "./modules/analytics-core/config/analyticsConfig";
 import { startSupportRetentionWorker } from "./modules/support-core/application/supportRetention";
+import { startWarehouseIncidentMonitor } from './modules/orders-core/receiving/maintenance';
 import { startSupportRulesWorker } from "./modules/support-core/application/supportRules";
 import { startSupportSlaMonitorWorker } from "./modules/support-core/application/supportSlaMonitor";
 import ordersFastifyRoutes from "./modules/orders-core/transport/fastify-routes";
@@ -125,6 +130,11 @@ async function start() {
   });
 
   // Modular native Fastify transport for orders.
+  await fastify.register(linehaulRoutes, { prefix: "/api/linehaul" });
+  await fastify.register(warehouseHandlingRoutes,{prefix:"/api/warehouse-handling"});
+  await fastify.register(deliveryZoneRoutes, { prefix: "/api/delivery-zones" });
+  await fastify.register(warehouseConnectionRoutes,{prefix:"/api/warehouse-connections"});
+  await fastify.register(routePreviewRoutes,{prefix:"/api/linehaul"});
   await fastify.register(ordersFastifyRoutes, { prefix: "/api/orders" });
   await fastify.register(pricingFastifyRoutes, { prefix: "/api/pricing" });
   await fastify.register(supportFastifyRoutes, { prefix: "/api/support" });
@@ -148,6 +158,7 @@ async function start() {
   initRealtimeHub(fastify.server, allowedOrigins);
   startNotificationRetentionWorker();
   startSupportRetentionWorker();
+  startWarehouseIncidentMonitor();
   startSupportRulesWorker();
   startSupportSlaMonitorWorker();
   ensureAnalyticsInvalidationConsumer();

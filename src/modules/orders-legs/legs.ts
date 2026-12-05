@@ -49,11 +49,12 @@ export async function upsertOrderLeg(
     if (input.legId) {
       const existing = await tx.orderLeg.findFirst({
         where: { id: input.legId, orderId },
-        select: { id: true, status:true, carrierBookingStatus:true },
+        select: { id: true, status:true, carrierBookingStatus:true, planningSource:true },
       });
       if (!existing) {
         throw orderError("Order leg not found for this order", 404);
       }
+      if(existing.planningSource==="internal_trip") throw orderError("Published internal journey legs cannot be edited through generic authoring",409);
       if(existing.status!=="planned" || existing.carrierBookingStatus!=="not_requested") throw orderError("Executed/accepted leg cannot be edited",409);
 
       leg = await tx.orderLeg.update({

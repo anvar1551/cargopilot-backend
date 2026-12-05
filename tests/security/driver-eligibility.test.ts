@@ -1,6 +1,6 @@
 jest.mock("../../src/config/prismaClient", () => ({ __esModule: true, default: require("./fixtures").database }));
 import { database as db } from "./fixtures";
-import { requireAcceptedDriver } from "../../src/modules/identity-access/application/driver-eligibility";
+import { requireAcceptedDriver, acceptedDrivers } from "../../src/modules/identity-access/application/driver-eligibility";
 import { DRIVER_PROFILES } from "../../src/modules/identity-access/application/driver-profiles";
 import { loadAccessSnapshot, clearIdentityAccessCacheForUser } from "../../src/modules/identity-access/access-control";
 const context = { tenantId: "tenant-a", companyId: "company-a" };
@@ -38,6 +38,7 @@ it.each(["revoked", "foreign-tenant", "foreign-company", "wrong-user", "wrong-br
   if (kind === "system-role") m.roles[0].role.isSystem = true;
   db.companyMembership.findFirst.mockResolvedValue(m);
   await expect(requireAcceptedDriver(db as any, context, "cm-a")).rejects.toMatchObject({ statusCode: 403 });
+  db.companyMembership.findMany.mockResolvedValue([m]);await expect(acceptedDrivers(db as any,context,["cm-a"],"drivers.telemetry")).resolves.toEqual([]);
   expect(db.companyMembership.update).not.toHaveBeenCalled(); expect(db.$executeRaw).not.toHaveBeenCalled();
 });
 it("managed driver access never inherits implicit company or user-global resource scopes", async () => {
@@ -48,3 +49,5 @@ it("classification replacement between reads cannot mix old permissions with new
   db.companyMembership.findFirst.mockResolvedValueOnce(record()).mockResolvedValueOnce(record("linehaul-driver.v1"));
   expect(await loadAccessSnapshot({ userId: "user-a", membershipId: "cm-a", companyMembershipId: "cm-a", ...context, tenantMembershipId: "tm-a", requireFresh: true })).toBeNull();
 });
+
+it('bounded batch uses the same accepted profiles without per-driver lookups',async()=>{db.companyMembership.findMany.mockResolvedValue([record('linehaul-driver.v1')]);const result=await acceptedDrivers(db as any,context,['cm-a'],'drivers.telemetry');expect(result).toMatchObject([{id:'cm-a',profileRevision:'linehaul-driver.v1'}]);expect(db.companyMembership.findFirst).not.toHaveBeenCalled();expect(db.companyMembership.findMany).toHaveBeenCalledTimes(1);expect(db.$queryRaw).toHaveBeenCalledTimes(1);expect(db.companyMembership.findMany.mock.calls[0][0].where).toMatchObject({...context,id:{in:['cm-a']},status:'active'});await expect(acceptedDrivers(db as any,context,Array(101).fill('cm-a'))).rejects.toMatchObject({statusCode:403});});

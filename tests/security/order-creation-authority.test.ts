@@ -316,7 +316,7 @@ it("does not log private addresses or coordinates during snapshot normalization"
     expect(mapped.dropoffAddress).toBe(input.addresses.dropoffAddress);
     expect(mapped.pickupLat).toBe(53.1);
     expect(mapped.dropoffLat).toBe(53.1);
-    expect(warning.mock.calls).toEqual([["ORDER_ADDRESS_COORDINATES_CONFLICT"]]);
+    expect(warning).not.toHaveBeenCalled();
     noBusinessEffects();
   } finally { warning.mockRestore(); }
 });

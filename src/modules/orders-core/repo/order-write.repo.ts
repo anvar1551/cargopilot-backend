@@ -1,4 +1,6 @@
 import { validateCreationReferences } from "../domain/creation-references";
+import { recordCreationCoverage } from "../../delivery-zones/order-decision";
+import { creationHistoryNote } from "../domain/location-input";
 import type { AppUser } from "../../../types/app-user";
 import { assertCreationInputAuthority, authorityError } from "../domain/creation-authority";
 import { requireTenantBoundOrderCompanyAuthority, hasCompanyScope } from "../domain/company-authority";
@@ -126,6 +128,19 @@ export const createOrder = async (
     if(existing) return {order:existing,replayed:true};
     const senderAddressId = references.senderAddressId ?? null;
     const receiverAddressId = references.receiverAddressId ?? null;
+    // References were authorized and locked above. Resolve inside this same transaction;
+    // explicit complete user pin wins, otherwise copy the current authorized master pin.
+    const effectiveCoordinates = async (id: string | null, lat: number | null | undefined, lng: number | null | undefined) => {
+      if (lat != null && lng != null) return { lat, lng };
+      if (!id) return { lat: null, lng: null };
+      const address = await tx.address.findFirst({ where: { id, tenantId: membership.tenantId!, customerEntityId: references.customerEntityId! }, select: { latitude: true, longitude: true } });
+      if (!address) throw authorityError("Authorized address is unavailable", 403);
+      if (address.latitude == null && address.longitude == null) return { lat: null, lng: null };
+      if (address.latitude == null || address.longitude == null || !Number.isFinite(address.latitude) || !Number.isFinite(address.longitude) || Math.abs(address.latitude) > 90 || Math.abs(address.longitude) > 180) throw authorityError("Saved address has invalid coordinates; choose a complete pin or correct the address");
+      return { lat: address.latitude, lng: address.longitude };
+    };
+    const pickup = await effectiveCoordinates(senderAddressId, payload.pickupLat, payload.pickupLng);
+    const delivery = await effectiveCoordinates(receiverAddressId, payload.dropoffLat, payload.dropoffLng);
     const createdAt = new Date();
     const orderNumber = await getNextOrderNumberTx(tx);
     const slaSnapshot = await resolveOrderSlaSnapshot({
@@ -143,6 +158,7 @@ export const createOrder = async (
     const pieceTotal =
       payload.pieceTotal ??
       (payload.parcels?.length ? payload.parcels.length : 1);
+    if (!Number.isInteger(pieceTotal) || pieceTotal < 1 || pieceTotal > 100 || (payload.parcels && payload.parcels.length !== pieceTotal)) throw authorityError("Provide 1–100 parcels and exactly one row per parcel");
 
     const parcelsToCreate = payload.parcels?.length
       ? payload.parcels.map((p, idx) => ({
@@ -154,13 +170,11 @@ export const createOrder = async (
           heightCm: p.heightCm ?? null,
           parcelCode: `${orderNumber}-${idx + 1}/${pieceTotal}`,
         }))
-      : [
-          {
-            pieceNo: 1,
+      : Array.from({ length: pieceTotal }, (_, index) => ({
+            pieceNo: index + 1,
             pieceTotal,
-            parcelCode: `${orderNumber}-1/${pieceTotal}`,
-          },
-        ];
+            parcelCode: `${orderNumber}-${index + 1}/${pieceTotal}`,
+          }));
 
     // DOM-06: creation quotes/COD requests are not accepted cash obligations.
     const created = await tx.order.create({
@@ -172,10 +186,10 @@ export const createOrder = async (
         pickupAddress: payload.pickupAddress,
         dropoffAddress: payload.dropoffAddress,
         destinationCity: payload.destinationCity ?? null,
-        pickupLat: payload.pickupLat ?? null,
-        pickupLng: payload.pickupLng ?? null,
-        dropoffLat: payload.dropoffLat ?? null,
-        dropoffLng: payload.dropoffLng ?? null,
+        pickupLat: pickup.lat,
+        pickupLng: pickup.lng,
+        dropoffLat: delivery.lat,
+        dropoffLng: delivery.lng,
         senderName: payload.senderName ?? null,
         senderPhone: payload.senderPhone ?? null,
         senderPhone2: payload.senderPhone2 ?? null,
@@ -221,7 +235,7 @@ export const createOrder = async (
         trackingEvents: {
           create: {
             status: OrderStatus.pending,
-            note: "Order created",
+            note: payload.creationVersion === 2 || payload.creationVersion === 3 ? creationHistoryNote(payload) : "Order created",
             actorId: actor?.id ?? null,
             actorRole: normalizeActorRoleForTracking(),
             // User.warehouseId is not tenant-bound. A later warehouse slice must
@@ -248,6 +262,7 @@ export const createOrder = async (
       },
     ]);
 
+    await recordCreationCoverage(tx,request,created);
     await tx.orderCreationReceipt.create({data:{intentId:intent.id,ordinal,tenantId:request.tenantId,companyId:request.companyId,orderId:created.id}});
     return {order:created,replayed:false};
   });

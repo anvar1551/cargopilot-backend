@@ -37,6 +37,7 @@ model OrderCustodyAction {
   @@unique([orderId, sequence])
   @@unique([id, orderId])
   @@index([tenantId, companyId, orderId, sequence])
+  WarehouseReceiptSession WarehouseReceiptSession?
 }
 
 model OrderCustodyParcel {

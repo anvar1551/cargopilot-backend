@@ -53,11 +53,13 @@ export async function autoBookCarrierForOrderLeg(args: {
       id: true,
       carrierBookingStatus: true,
       carrierProviderId: true,
+      planningSource: true,
     },
   });
   if (!leg) {
     return { matched: false, booked: false, skippedReason: "leg not found" };
   }
+  if (leg.planningSource === "internal_trip") return {matched:false,booked:false,skippedReason:"Internal trip legs never use carrier providers"};
   if (leg.carrierBookingStatus !== "not_requested") {
     return {
       matched: false,

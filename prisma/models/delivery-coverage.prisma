@@ -1,0 +1,186 @@
+// SQL owns geometry, check constraints, append-only triggers and deferred receipt links.
+model DeliveryCoverageCatalog {
+  tenantId                  String                      @db.Uuid
+  companyId                 String                      @db.Uuid
+  generation                Int                         @default(0)
+  updatedAt                 DateTime                    @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  Organization              Organization                @relation(fields: [tenantId, companyId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageOperation DeliveryCoverageOperation[]
+  DeliveryZone              DeliveryZone[]
+
+  @@id([tenantId, companyId])
+}
+
+model DeliveryCoverageEvent {
+  id                        String                    @id @db.Uuid
+  tenantId                  String                    @db.Uuid
+  companyId                 String                    @db.Uuid
+  zoneId                    String                    @db.Uuid
+  operationId               String                    @db.Uuid
+  actorMembershipId         String                    @db.Uuid
+  kind                      String
+  content                   Json
+  createdAt                 DateTime                  @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership         CompanyMembership         @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageOperation DeliveryCoverageOperation @relation(fields: [tenantId, companyId, operationId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZone              DeliveryZone              @relation(fields: [tenantId, companyId, zoneId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([tenantId, companyId, zoneId, createdAt], map: "DeliveryCoverageEvent_context")
+}
+
+model DeliveryCoverageOperation {
+  id                      String                   @id @db.Uuid
+  tenantId                String                   @db.Uuid
+  companyId               String                   @db.Uuid
+  actorMembershipId       String                   @db.Uuid
+  kind                    String
+  intentHash              String
+  result                  Json
+  createdAt               DateTime                 @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  DeliveryCoverageEvent   DeliveryCoverageEvent[]
+  CompanyMembership       CompanyMembership        @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageCatalog DeliveryCoverageCatalog  @relation(fields: [tenantId, companyId], references: [tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageReview  DeliveryCoverageReview[]
+  DeliveryZoneRevision    DeliveryZoneRevision[]
+
+  @@unique([tenantId, companyId, id])
+}
+
+model DeliveryCoverageReview {
+  id                                                                                                         String                       @id @db.Uuid
+  tenantId                                                                                                   String                       @db.Uuid
+  companyId                                                                                                  String                       @db.Uuid
+  zoneId                                                                                                     String                       @db.Uuid
+  draftVersion                                                                                               Int
+  baseRevisionId                                                                                             String?                      @db.Uuid
+  generation                                                                                                 Int
+  action                                                                                                     String
+  candidate                                                                                                  Json
+  basisHash                                                                                                  String
+  summary                                                                                                    Json
+  actorMembershipId                                                                                          String                       @db.Uuid
+  operationId                                                                                                String                       @db.Uuid
+  createdAt                                                                                                  DateTime                     @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  CompanyMembership                                                                                          CompanyMembership            @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageOperation                                                                                  DeliveryCoverageOperation    @relation(fields: [tenantId, companyId, operationId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZoneRevision_DeliveryCoverageReview_tenantId_companyId_zoneId_baseRevisionIdToDeliveryZoneRevision DeliveryZoneRevision?        @relation("DeliveryCoverageReview_tenantId_companyId_zoneId_baseRevisionIdToDeliveryZoneRevision", fields: [tenantId, companyId, zoneId, baseRevisionId], references: [tenantId, companyId, zoneId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZone                                                                                               DeliveryZone                 @relation(fields: [tenantId, companyId, zoneId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageReviewItem                                                                                 DeliveryCoverageReviewItem[]
+  DeliveryZoneRevision_DeliveryZoneRevision_tenantId_companyId_reviewIdToDeliveryCoverageReview              DeliveryZoneRevision[]       @relation("DeliveryZoneRevision_tenantId_companyId_reviewIdToDeliveryCoverageReview")
+
+  @@unique([tenantId, companyId, id])
+}
+
+model DeliveryCoverageReviewItem {
+  reviewId               String                 @db.Uuid
+  orderId                String                 @db.Uuid
+  tenantId               String                 @db.Uuid
+  companyId              String                 @db.Uuid
+  basis                  Json
+  currentResult          Json
+  proposedResult         Json
+  DeliveryCoverageReview DeliveryCoverageReview @relation(fields: [tenantId, companyId, reviewId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  Order                  Order                  @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([reviewId, orderId])
+}
+
+model DeliveryZone {
+  id                                                                                             String                   @id @db.Uuid
+  tenantId                                                                                       String                   @db.Uuid
+  companyId                                                                                      String                   @db.Uuid
+  activeRevisionId                                                                               String?                  @db.Uuid
+  createdAt                                                                                      DateTime                 @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  DeliveryCoverageEvent                                                                          DeliveryCoverageEvent[]
+  DeliveryCoverageReview                                                                         DeliveryCoverageReview[]
+  DeliveryCoverageCatalog                                                                        DeliveryCoverageCatalog  @relation(fields: [tenantId, companyId], references: [tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZoneRevision_DeliveryZone_tenantId_companyId_id_activeRevisionIdToDeliveryZoneRevision DeliveryZoneRevision?    @relation("DeliveryZone_tenantId_companyId_id_activeRevisionIdToDeliveryZoneRevision", fields: [tenantId, companyId, id, activeRevisionId], references: [tenantId, companyId, zoneId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZoneDraft                                                                              DeliveryZoneDraft[]
+  DeliveryZoneRevision_DeliveryZoneRevision_tenantId_companyId_zoneIdToDeliveryZone              DeliveryZoneRevision[]   @relation("DeliveryZoneRevision_tenantId_companyId_zoneIdToDeliveryZone")
+
+  @@unique([tenantId, companyId, id])
+}
+
+model DeliveryZoneDelegationCeiling {
+  membershipId               String                     @id @db.Uuid
+  tenantId                   String                     @db.Uuid
+  companyId                  String                     @db.Uuid
+  profileRevisions           String[]
+  warehouseIds               String[]                   @db.Uuid
+  acceptedOperationId        String                     @db.Uuid
+  baseAuthorizationVersion   Int
+  enabled                    Boolean                    @default(true)
+  CompanyDelegationAction    CompanyDelegationAction    @relation(fields: [acceptedOperationId, membershipId, tenantId, companyId], references: [operationId, targetMembershipId, tenantId, companyId], onUpdate: Restrict)
+  CompanyDelegationAuthority CompanyDelegationAuthority @relation(fields: [membershipId, tenantId, companyId], references: [membershipId, tenantId, companyId], onUpdate: Restrict)
+
+  @@unique([membershipId, tenantId, companyId], map: "DeliveryZoneDelegationCeiling_context_key")
+}
+
+model DeliveryZoneDraft {
+  zoneId               String                @id @db.Uuid
+  tenantId             String                @db.Uuid
+  companyId            String                @db.Uuid
+  version              Int
+  baseRevisionId       String?               @db.Uuid
+  action               String
+  name                 String
+  warehouseId          String                @db.Uuid
+  serviceTypes         String[]
+  boundary             Json
+  reason               String                @default("")
+  updatedAt            DateTime              @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  actorMembershipId    String                @db.Uuid
+  CompanyMembership    CompanyMembership     @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZoneRevision DeliveryZoneRevision? @relation(fields: [tenantId, companyId, zoneId, baseRevisionId], references: [tenantId, companyId, zoneId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZone         DeliveryZone          @relation(fields: [tenantId, companyId, zoneId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse            Warehouse             @relation(fields: [tenantId, warehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model DeliveryZoneRevision {
+  id                                                                                                           String                    @id @db.Uuid
+  tenantId                                                                                                     String                    @db.Uuid
+  companyId                                                                                                    String                    @db.Uuid
+  zoneId                                                                                                       String                    @db.Uuid
+  generation                                                                                                   Int
+  action                                                                                                       String
+  name                                                                                                         String
+  warehouseId                                                                                                  String                    @db.Uuid
+  serviceTypes                                                                                                 String[]
+  geometry                                                                                                     Unsupported("geometry")
+  reviewId                                                                                                     String                    @db.Uuid
+  operationId                                                                                                  String                    @db.Uuid
+  actorMembershipId                                                                                            String                    @db.Uuid
+  reason                                                                                                       String
+  createdAt                                                                                                    DateTime                  @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  DeliveryCoverageReview_DeliveryCoverageReview_tenantId_companyId_zoneId_baseRevisionIdToDeliveryZoneRevision DeliveryCoverageReview[]  @relation("DeliveryCoverageReview_tenantId_companyId_zoneId_baseRevisionIdToDeliveryZoneRevision")
+  DeliveryZone_DeliveryZone_tenantId_companyId_id_activeRevisionIdToDeliveryZoneRevision                       DeliveryZone[]             @relation("DeliveryZone_tenantId_companyId_id_activeRevisionIdToDeliveryZoneRevision")
+  DeliveryZoneDraft                                                                                            DeliveryZoneDraft[]
+  CompanyMembership                                                                                            CompanyMembership         @relation(fields: [actorMembershipId, tenantId, companyId], references: [id, tenantId, companyId], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageOperation                                                                                    DeliveryCoverageOperation @relation(fields: [tenantId, companyId, operationId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryCoverageReview_DeliveryZoneRevision_tenantId_companyId_reviewIdToDeliveryCoverageReview              DeliveryCoverageReview    @relation("DeliveryZoneRevision_tenantId_companyId_reviewIdToDeliveryCoverageReview", fields: [tenantId, companyId, reviewId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  DeliveryZone_DeliveryZoneRevision_tenantId_companyId_zoneIdToDeliveryZone                                    DeliveryZone              @relation("DeliveryZoneRevision_tenantId_companyId_zoneIdToDeliveryZone", fields: [tenantId, companyId, zoneId], references: [tenantId, companyId, id], onDelete: NoAction, onUpdate: NoAction)
+  Warehouse                                                                                                    Warehouse                 @relation(fields: [tenantId, warehouseId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([tenantId, companyId, generation])
+  @@unique([tenantId, companyId, id])
+  @@unique([tenantId, companyId, zoneId, id])
+  @@index([tenantId, companyId, zoneId], map: "DeliveryZoneRevision_context")
+  @@index([geometry], map: "DeliveryZoneRevision_spatial", type: Gist)
+}
+
+model OrderDeliveryCoverageDecision {
+  id            String   @id @db.Uuid
+  tenantId      String   @db.Uuid
+  companyId     String   @db.Uuid
+  orderId       String   @db.Uuid
+  policyVersion Int
+  generation    Int
+  basis         Json
+  result        Json
+  createdAt     DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz(6)
+  Order         Order    @relation(fields: [tenantId, orderId, companyId], references: [tenantId, id, ownerOrgId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([tenantId, companyId, orderId])
+  LinehaulRouteSelection LinehaulRouteSelection[]
+  @@unique([id, tenantId, companyId, orderId], map: "CoverageDecision_selection_identity")
+}

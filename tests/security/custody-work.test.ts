@@ -1,3 +1,4 @@
+jest.mock("../../src/modules/orders-core/receiving/guard",()=>({receivingInstalled:jest.fn().mockResolvedValue(false)}));
 jest.mock("../../src/modules/identity-access/application/driver-eligibility", () => ({ requireAcceptedDriver: jest.fn() }));
 import { requireAcceptedDriver } from "../../src/modules/identity-access/application/driver-eligibility";
 jest.mock("../../src/config/prismaClient", () => ({ __esModule: true, default: require("./fixtures").database }));
@@ -9,7 +10,7 @@ const id = (n: number) => `b0000000-0000-4000-8000-${String(n).padStart(12,"0")}
 const actor = { id:id(1), tenantId:id(2), tenantMembershipId:id(3), companyId:id(4), companyMembershipId:id(5), membershipId:id(5),
   permissionCodes:["shipment.view","shipment.custody.intake"], scopes:[{scopeType:"warehouse",scopeRefId:id(6)}] };
 beforeEach(() => {
-  jest.clearAllMocks(); (requireAcceptedDriver as jest.Mock).mockResolvedValue({driverType:"linehaul"});
+  jest.clearAllMocks();require("../../src/modules/orders-core/receiving/guard").receivingInstalled.mockResolvedValue(false); (requireAcceptedDriver as jest.Mock).mockResolvedValue({driverType:"linehaul"});
   (requireCustodyReadActor as jest.Mock).mockImplementation((a:any)=>(requireCustodyActor as jest.Mock)(a)); (requireCustodyActor as jest.Mock).mockResolvedValue(actor); (requireCustodyDriver as jest.Mock).mockResolvedValue({});
   db.$transaction.mockImplementation(async (fn:any)=>fn(db)); db.$executeRawUnsafe.mockResolvedValue(0);
   db.warehouse.findMany.mockResolvedValue([{id:id(6)}]); db.user.findUnique.mockResolvedValue({driverType:"linehaul"}); db.$queryRaw.mockResolvedValue([]);

@@ -1,5 +1,6 @@
 import { FastifyPluginAsync } from "fastify";
 import { z, ZodError } from "zod";
+import { locationCoordinates } from "../../orders-core/domain/location-input";
 
 import { fastifyAuth } from "../../../modules/identity-access/transport/fastify-auth";
 import {
@@ -16,8 +17,7 @@ const addressCreateSchema = z.object({
   city: z.string().optional().nullable(),
   neighborhood: z.string().optional().nullable(),
   street: z.string().optional().nullable(),
-  latitude: z.number().optional().nullable(),
-  longitude: z.number().optional().nullable(),
+  ...locationCoordinates,
   addressLine1: z.string().optional().nullable(),
   addressLine2: z.string().optional().nullable(),
   building: z.string().optional().nullable(),

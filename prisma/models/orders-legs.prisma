@@ -69,6 +69,11 @@ enum OrderDocumentFormat {
 }
 
 model OrderLeg {
+planningSource String?
+linehaulCurrentStates WarehouseParcelState[] @relation("LH_CurrentLeg")
+linehaulOffers WarehouseReceiptOffer[] @relation("LH_OfferLeg")
+lh_OrderLegParcel_leg OrderLegParcel[] @relation("LH_OrderLegParcel_leg")
+lh_LinehaulManifestParcel_leg LinehaulManifestParcel[] @relation("LH_LinehaulManifestParcel_leg")
   custodyActions OrderCustodyAction[]
   financeJournalDimensions FinanceJournalLine[] @relation("JournalDimensionLeg")
   financeJournalProviders FinanceJournalLine[] @relation("JournalDimensionLegProvider")

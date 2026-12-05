@@ -5,6 +5,7 @@ import { requireAcceptedDriver } from "../../identity-access/application/driver-
 import { authorizeCustodyAction, authorizeCustodyRead, initialPickupWhere, loadCustodySource, ownedCustodyWhere, requireCustodyActor, requireCustodyReadActor, requireCustodyProofOrder } from "../domain/custody-access";
 import { readWarehouseCustody } from "../operations/warehouse-custody";
 import { orderError, type OrderActor } from "../shared";
+import { driverServiceCharge } from "./driver-service-charge";
 
 const uuid = z.string().uuid();
 /** Action hints are current preflight, never execution authority. Mutations reauthorize under their existing locks. */
@@ -35,9 +36,13 @@ export async function readDriverWork(requested: OrderActor, orderId: string) {
   }
   const operational = await prisma.order.findFirst({ where: ownedCustodyWhere(a, orderId), select: {
     senderName: true, senderPhone: true, pickupAddress: true, receiverName: true, receiverPhone: true, dropoffAddress: true,
+    pickupLat: true, pickupLng: true, dropoffLat: true, dropoffLng: true,
   } });
   if (!operational) throw orderError("Owned driver work required", 403);
-  return { ...detail, driverActions, proofStages, operational };
+  const serviceCharge = await driverServiceCharge(prisma, orderId, {tenantId:a.tenantId!,companyId:a.companyId!});
+  if(detail.actions.includes('cancel-offer'))driverActions.push('cancel-offer');
+  if(detail.parcelReceiving&&!(detail.parcelReceiving as {completed:boolean}).completed)driverActions.length=0;
+  return { ...detail, driverActions, proofStages, operational, serviceCharge };
 }
 
 const page = z.object({ limit: z.coerce.number().int().min(1).max(20).default(20), cursor: z.string().max(1024).optional() }).strict();
@@ -63,7 +68,8 @@ export async function readPickupDestinations(requested: OrderActor, orderId: str
     }
     const rows = await tx.warehouse.findMany({ where: { tenantId: a.tenantId!, ...(after ? { id: { gt: after } } : {}) },
       select: { id: true, name: true, location: true }, orderBy: { id: "asc" }, take: p.data.limit + 1 });
-    const items = rows.slice(0, p.data.limit);
+    const firstLeg=await tx.orderLeg.findFirst({where:{orderId,order:{tenantId:a.tenantId!,ownerOrgId:a.companyId!},status:'planned',carrierProviderId:null,carrierBookingStatus:'not_requested'},orderBy:{sequence:'asc'},select:{fromWarehouseId:true}});
+    const items = rows.slice(0, p.data.limit).map(row=>({...row,recommended:!!firstLeg?.fromWarehouseId&&row.id===firstLeg.fromWarehouseId}));
     return { items, nextCursor: rows.length > p.data.limit && items.length ? Buffer.from(JSON.stringify({ context, after: items[items.length - 1].id })).toString("base64url") : null };
   }, { timeout: 10000 });
 }

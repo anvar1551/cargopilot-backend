@@ -1,6 +1,7 @@
 import { validateCreationReferences } from "../domain/creation-references";
 import prisma from "../../../config/prismaClient";
 import { requireTenantBoundOrderCompanyAuthority, hasCompanyScope } from "../domain/company-authority";
+import { readCreationCapabilities } from "../read/creation-capabilities";
 import { authorityError } from "../domain/creation-authority";
 import { PaymentType, TransportMode } from "@prisma/client";
 import { createOrder, getOrderCreationRetry } from "../repo/order-write.repo";
@@ -230,6 +231,7 @@ export async function prepareAuthorizedOrderCreation(
     throw err;
   }
   const actor = requireOrderActor(user);
+  if (mapped.creationVersion && !(await readCreationCapabilities(actor)).normalizationVersions.includes(mapped.creationVersion)) throw Object.assign(new Error(`Creation identity version ${mapped.creationVersion} requires its approved installation; nothing was created`), { statusCode: 503 });
   const membership = await requireTenantBoundOrderCompanyAuthority(prisma, actor, "shipment.create");
   if (!hasCompanyScope(membership)) throw authorityError("Company creation scope required", 403);
 
