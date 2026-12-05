@@ -45,6 +45,7 @@
   "type": "commonjs",
   "dependencies": {
     "@aws-sdk/client-s3": "3.1146.0",
+    "@aws-sdk/client-sqs": "3.1146.0",
     "@aws-sdk/s3-request-presigner": "3.1146.0",
     "@fastify/cors": "^11.2.0",
     "@fastify/multipart": "10.1.2",
@@ -52,6 +53,7 @@
     "@prisma/adapter-pg": "7.10.0",
     "@prisma/client": "7.10.0",
     "@sap/hana-client": "^2.26.18",
+    "@simplewebauthn/server": "14.1.0",
     "bcryptjs": "^3.0.2",
     "bwip-js": "^4.8.0",
     "decimal.js": "^10.6.0",
@@ -59,6 +61,8 @@
     "fastify": "5.12.5",
     "ioredis": "^5.10.1",
     "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^10.2.1",
+    "otpauth": "9.6.0",
     "pdfkit": "^0.17.2",
     "pg": "^8.16.3",
     "prisma": "7.10.0",
@@ -74,16 +78,23 @@
     "@types/jest": "^30.0.0",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^24.6.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/pdfkit": "^0.17.3",
     "@types/pg": "^8.16.0",
     "@types/qrcode": "^1.5.6",
     "@types/uuid": "^10.0.0",
     "jest": "30.5.2",
+    "socket.io-client": "^4.8.4",
     "ts-jest": "29.4.14",
     "ts-node-dev": "^2.0.0",
     "typescript": "^5.9.2"
   },
   "engines": {
     "node": ">=22.12.0 <23"
+  },
+  "overrides": {
+    "@aws-sdk/client-sqs": {
+      "@aws-sdk/middleware-sdk-sqs": "3.972.43"
+    }
   }
 }

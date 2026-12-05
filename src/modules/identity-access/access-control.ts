@@ -106,17 +106,18 @@ export async function loadAccessSnapshot(args: {
   companyMembershipId?: string;
   requireFresh?: boolean;
   explicitScopesOnly?: boolean;
-}): Promise<AccessSnapshot | null> {
+}, transaction?: Prisma.TransactionClient): Promise<AccessSnapshot | null> {
+  const source = transaction ?? prisma;
   const userId = String(args.userId || "").trim();
   const membershipId = String(args.membershipId || "").trim();
   if (!userId || !membershipId) return null;
 
-  if (!args.requireFresh && !args.explicitScopesOnly) {
+  if (!transaction && !args.requireFresh && !args.explicitScopesOnly) {
     const cached = readAccessCache(userId, membershipId, args);
     if (cached) return cached;
   }
 
-  const membership = await prisma.companyMembership.findFirst({
+  const membership = await source.companyMembership.findFirst({
     where: {
       id: membershipId,
       userId,
@@ -196,7 +197,7 @@ export async function loadAccessSnapshot(args: {
 
   if (membership.driverEligibility) {
     try {
-      const accepted = await requireAcceptedDriver(prisma, { tenantId: membership.tenantId, companyId: membership.companyId }, membership.id);
+      const accepted = await requireAcceptedDriver(source, { tenantId: membership.tenantId, companyId: membership.companyId }, membership.id);
       // A replacement between the two reads must not return the previous profile's
       // permissions together with the new accepted classification.
       if (membership.roles.length !== 1 || roleCodes[0] !== accepted.profileRevision || membership.scopes.length ||
@@ -235,7 +236,7 @@ export async function loadAccessSnapshot(args: {
     scopes,
   };
   if (!matchesExpectedContext(snapshot, args)) return null;
-  if (!args.explicitScopesOnly) writeAccessCache(snapshot);
+  if (!transaction && !args.explicitScopesOnly) writeAccessCache(snapshot);
   return snapshot;
 }
 
@@ -406,6 +407,14 @@ async function buildOrderScopeWhereInternal(
     explicitScopesOnly: !includeGlobalUserBindings,
   });
   if (!snapshot) return { id: "__no_access__" };
+  return orderScopeFromSnapshot(snapshot, user.id, requiredPermission, includeGlobalUserBindings);
+}
+
+/** Pure compiler for a server-loaded snapshot. Callers remain responsible for fresh admission. */
+export function orderScopeFromSnapshot(
+  snapshot: AccessSnapshot, userId: string, requiredPermission: string | undefined,
+  includeGlobalUserBindings = false,
+): Prisma.OrderWhereInput {
   if (requiredPermission && !snapshot.permissionCodes.includes(requiredPermission)) {
     return { id: "__no_access__" };
   }
@@ -439,7 +448,7 @@ async function buildOrderScopeWhereInternal(
   }
 
   if (snapshot.permissionCodes.includes("shipment.assignCourier")) {
-    clauses.push({ assignedDriverId: user.id });
+    clauses.push({ assignedDriverId: userId });
   }
 
   if (

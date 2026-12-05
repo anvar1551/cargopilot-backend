@@ -313,6 +313,10 @@ model MembershipScope {
 
 model User {
  trackingShifts DriverTrackingShift[] @relation("TrackingUser")
+  securityEmail UserSecurityEmail?
+  securityMail SecurityMailOutbox[]
+  passwordRecoveryTokens PasswordRecoveryToken[]
+  passwordRecoveryAudit PasswordRecoveryAudit[]
   driverInvitationAcceptances CompanyDriverAction[]
   invitationAcceptances CompanyDelegationAction[]
   onboardingReceipts TenantOnboardingReceipt[]

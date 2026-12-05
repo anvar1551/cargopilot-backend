@@ -19,7 +19,7 @@ it.each(["schema","incorrect","unauthorized","internal"])("password %s rejection
 it("logout invalid input emits no submitted token and never calls revocation",async()=>{const response=await request("logout",{refreshToken:"short"});expect(response.statusCode).toBe(400);expect(revokeRefreshSession).not.toHaveBeenCalled();diagnostic("LOGOUT_INPUT_REJECTED",response);});
 it("logout internal exception is sanitized and cannot claim confirmed revocation",async()=>{jest.mocked(revokeRefreshSession).mockRejectedValue(Error(privateValue));const response=await request("logout",{refreshToken:privateValue});expect(response.statusCode).toBe(500);expect(response.json()).toEqual({error:"Logout failed"});diagnostic("LOGOUT_UNAVAILABLE",response);});
 it("successful password and indistinguishable no-op logout preserve response contracts without rejection diagnostics",async()=>{
- jest.mocked(changeUserPassword).mockResolvedValue(undefined);jest.mocked(revokeRefreshSession).mockResolvedValue(undefined);
+ jest.mocked(changeUserPassword).mockResolvedValue(undefined);jest.mocked(revokeRefreshSession).mockResolvedValue(false);
  expect((await request("change-password",{currentPassword:privateValue,newPassword:"synthetic-new-password"})).json()).toEqual({message:"Password updated successfully"});expect((await request("logout",{refreshToken:privateValue})).json()).toEqual({ok:true});expect(console.warn).not.toHaveBeenCalled();
 });
 

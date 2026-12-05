@@ -1,3 +1,4 @@
+jest.setTimeout(30000);
 jest.mock("../../src/config/prismaClient", () => ({ __esModule: true, default: new Proxy({}, {
         get: (_target, key) => { const value = (mockDb as any)[key]; return typeof value === "function" ? value.bind(mockDb) : value; },
     }) }));
@@ -48,7 +49,7 @@ function request(input = intent()) {
         profileRevision: ONBOARDING_PROFILE_V2, issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 240000).toISOString() };
     return { intent: input, permit, signature: sign(null, Buffer.from(canonicalOnboardingPermit(permit)), keys.privateKey).toString("base64"), initialCredentialHash: credentialHash };
 }
-const tables = ["Tenant", "Organization", "User", "TenantMembership", "CompanyMembership", "Role", "RolePermission", "MembershipRole", "MembershipScope", "TenantOnboardingReceipt", "CompanyDelegationAuthority", "CompanyInvitation", "CompanyOperationalGrant", "CompanyDelegationAction", "UserRefreshSession", "CredentialSecurityEvent"];
+const tables = ["Tenant", "Organization", "User", "TenantMembership", "CompanyMembership", "Role", "RolePermission", "MembershipRole", "MembershipScope", "TenantOnboardingReceipt", "CompanyDelegationAuthority", "CompanyInvitation", "CompanyOperationalGrant", "CompanyDelegationAction", "UserRefreshSession", "CredentialSecurityEvent", "WarehouseIncidentDelegationCeiling"];
 async function counts() { const result: Record<string, number> = {}; for (const table of tables)
     result[table] = Number((await pool.query(`SELECT count(*) AS count FROM "${table}"`)).rows[0].count); return result; }
 beforeAll(async () => {
@@ -72,7 +73,7 @@ afterAll(async () => {
     delete process.env.CARGOPILOT_ONBOARDING_REGISTRY_PATH;
 });
 import { createCompanyInvitation, acceptCompanyInvitation, mutateCompanyOperationalGrant, authorizeCompanyDelegator, cancelCompanyInvitation } from "../../src/modules/identity-access/application/company-delegation";
-import { DELEGATION_REVISION, delegationFingerprint } from "../../src/modules/identity-access/application/operational-profiles";
+import { DELEGATION_REVISION, delegationFingerprint, warehouseIdsSchema } from "../../src/modules/identity-access/application/operational-profiles";
 import jwt from "jsonwebtoken";
 import Fastify from "fastify";
 import { fastifyAuth } from "../../src/modules/identity-access/transport/fastify-auth";
@@ -80,7 +81,7 @@ import { hasLiveAccessSession } from "../../src/modules/identity-access/applicat
 async function admin() { const args = request(), result = await onboardTenant(mockDb, args); const login = await loginUser({ email: args.intent.administrator.email, password }); return { ...result, actor: { ...login.user, id: login.user.userId }, login }; }
 const inviteInput = (extra: any = {}) => ({ operationId: randomUUID(), email: randomUUID() + "@example.invalid", profileRevision: "operational-clerk.v1", warehouseIds: [], reason: "Synthetic approved invitation", ...extra });
 async function enrolled(a: any, extra: any = {}) { const input = inviteInput(extra), invitation = await createCompanyInvitation(mockDb, a.actor, input); const pass = randomUUID() + "-synthetic"; const accepted = await acceptCompanyInvitation(mockDb, { token: invitation.token, operationId: randomUUID(), name: "Synthetic recipient", password: pass }); return { input, invitation, accepted, pass }; }
-function ownerRequest(membershipId: string, warehouseIds: string[] = [], action = "operator-authorize") { const intent = { operationId: randomUUID(), membershipId, action, warehouseIds, ceilingRevision: DELEGATION_REVISION, profileRevision: ONBOARDING_PROFILE_V2, reason: "Synthetic reviewed owner authority" }; const now = Date.now(); const permit = { version: 1, operatorId: ONBOARDING_OPERATOR, keyFingerprint, operationId: intent.operationId, intentFingerprint: delegationFingerprint("operator-authority", intent), profileRevision: ONBOARDING_PROFILE_V2, issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 240000).toISOString() }; return { intent, permit, signature: sign(null, Buffer.from(canonicalOnboardingPermit(permit)), keys.privateKey).toString("base64") }; }
+function ownerRequest(membershipId: string, warehouseIds: string[] = [], action = "operator-authorize") { const intent = { operationId: randomUUID(), membershipId, action, warehouseIds: warehouseIdsSchema.parse(warehouseIds), ceilingRevision: DELEGATION_REVISION, profileRevision: ONBOARDING_PROFILE_V2, reason: "Synthetic reviewed owner authority" }; const now = Date.now(); const permit = { version: 1, operatorId: ONBOARDING_OPERATOR, keyFingerprint, operationId: intent.operationId, intentFingerprint: delegationFingerprint("operator-authority", intent), profileRevision: ONBOARDING_PROFILE_V2, issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 240000).toISOString() }; return { intent, permit, signature: sign(null, Buffer.from(canonicalOnboardingPermit(permit)), keys.privateKey).toString("base64") }; }
 async function graphDigest() { const graph: Record<string, unknown> = {}; for (const table of tables)
     graph[table] = (await pool.query(`SELECT to_jsonb(record) AS row FROM "${table}" AS record ORDER BY to_jsonb(record)::text`)).rows; return createHash("sha256").update(JSON.stringify(graph)).digest("hex"); }
 async function unchanged(work: () => Promise<unknown>) { const before = await graphDigest(); await expect(work()).rejects.toThrow(); expect(await graphDigest()).toBe(before); }
@@ -511,4 +512,284 @@ it("review correction: ceiling covering existing and new scopes allows replaceme
         const m = await mockDb.companyMembership.findUniqueOrThrow({ where: { id: target.accepted.companyMembershipId }, include: { scopes: true } });
         expect(m.scopes.map(s => `${s.scopeType}:${s.scopeRefId}`)).toEqual([profileRevision === "operational-warehouse.v1" ? `warehouse:${warehouses[0].id}` : `company:${bActor.companyId}`]);
     }
+});
+
+import { authorizeWarehouseIncidentDelegation,normalizeIncidentDelegationIntent,readOperationalDelegation } from "../../src/modules/identity-access/application/company-delegation";
+import { INCIDENT_PROFILES,INCIDENT_DELEGATION_REVISION } from "../../src/modules/identity-access/application/warehouse-incident-profiles";
+import {authorizeDeliveryZoneDelegation,normalizeDeliveryZoneDelegationIntent} from "../../src/modules/identity-access/application/company-delegation";
+import {DELIVERY_ZONE_PROFILES,DELIVERY_ZONE_DELEGATION_REVISION} from "../../src/modules/identity-access/application/delivery-zone-profiles";
+import {coverageWorkspace} from "../../src/modules/delivery-zones/read";
+import {saveCoverageDraft} from "../../src/modules/delivery-zones/drafts";
+import {reviewCoverage,publishCoverage} from "../../src/modules/delivery-zones/publication";
+async function zoneOwnerRequest(a:any,warehouseId:string,expectedAcceptanceId:string|null=null,action="operator-authorize"){
+ const m=await mockDb.companyMembership.findUniqueOrThrow({where:{id:a.companyMembershipId}});
+ const normalized=normalizeDeliveryZoneDelegationIntent({operationId:randomUUID(),membershipId:m.id,userId:m.userId,tenantId:m.tenantId,companyId:m.companyId,tenantMembershipId:m.tenantMembershipId,profileRevision:DELIVERY_ZONE_DELEGATION_REVISION,action,profileRevisions:Object.keys(DELIVERY_ZONE_PROFILES),warehouseIds:[warehouseId],expectedAcceptanceId,expectedBaseAuthorizationVersion:m.authorizationVersion,reason:"Disposable delivery-zone ceiling"});
+ writeFileSync(registryPath,JSON.stringify({...registry,profileRevision:DELIVERY_ZONE_DELEGATION_REVISION}));
+ const now=Date.now(),permit={version:1,operatorId:ONBOARDING_OPERATOR,keyFingerprint,operationId:normalized.intent.operationId,intentFingerprint:normalized.fingerprint,profileRevision:DELIVERY_ZONE_DELEGATION_REVISION,issuedAt:new Date(now).toISOString(),expiresAt:new Date(now+240000).toISOString()};
+ return {intent:normalized.intent,permit,signature:sign(null,Buffer.from(canonicalOnboardingPermit(permit)),keys.privateKey).toString("base64")};
+}
+it("delivery-zone provisioning requires its exact owner ceiling and individual acceptance",async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:"Zone origin",location:"Synthetic"}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ await unchanged(()=>createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:"delivery-zone-editor.v1",warehouseIds:[w.id]})));
+ const before=await mockDb.companyMembership.findUniqueOrThrow({where:{id:a.companyMembershipId},include:{roles:true,scopes:true}});
+ const signed=await zoneOwnerRequest(a,w.id);await authorizeDeliveryZoneDelegation(mockDb,signed);
+ const after=await mockDb.companyMembership.findUniqueOrThrow({where:{id:a.companyMembershipId},include:{roles:true,scopes:true}});
+ expect(after.authorizationVersion).toBe(before.authorizationVersion);expect(after.roles).toEqual(before.roles);expect(after.scopes).toEqual(before.scopes);
+ expect(await authorizeDeliveryZoneDelegation(mockDb,signed)).toMatchObject({contract:DELIVERY_ZONE_DELEGATION_REVISION});
+ const zoneActors:Record<string,any>={};
+ for(const profile of Object.keys(DELIVERY_ZONE_PROFILES) as (keyof typeof DELIVERY_ZONE_PROFILES)[]){
+  const e=await enrolled(a,{profileRevision:profile,warehouseIds:[w.id]});
+  const m=await mockDb.companyMembership.findUniqueOrThrow({where:{id:e.accepted.companyMembershipId},include:{roles:{include:{role:{include:{rolePermissions:{include:{permission:true}}}}}},scopes:true}});
+  expect(m.roles.flatMap(r=>r.role.rolePermissions.map(p=>p.permission.key)).sort()).toEqual([...DELIVERY_ZONE_PROFILES[profile]].sort());
+  expect(m.scopes.map(s=>s.scopeRefId)).toEqual([w.id]);
+  const zoneActor={id:m.userId,membershipId:m.id,companyMembershipId:m.id,tenantMembershipId:m.tenantMembershipId,tenantId:m.tenantId,companyId:m.companyId};zoneActors[profile]=zoneActor;
+  const workspace=await mockDb.$transaction(tx=>coverageWorkspace(tx,zoneActor));
+  expect(workspace.warehouses.map(row=>row.id)).toEqual([w.id]);
+  expect(workspace.capabilities).toEqual({edit:profile==="delivery-zone-editor.v1",publish:profile==="delivery-zone-publisher.v1"});
+  if(profile!=="delivery-zone-editor.v1")await expect(mockDb.$transaction(tx=>saveCoverageDraft(tx,zoneActor,{}))).rejects.toMatchObject({statusCode:403});
+  if(profile!=="delivery-zone-publisher.v1")await expect(mockDb.$transaction(tx=>publishCoverage(tx,zoneActor,{}))).rejects.toMatchObject({statusCode:403});
+  await unchanged(()=>mutateCompanyOperationalGrant(mockDb,a.actor,{operationId:randomUUID(),membershipId:m.id,action:"grant",profileRevision:profile,warehouseIds:[w.id],reason:"Must not bypass personal acceptance"}));
+ }
+ const zoneId=randomUUID(),editor=zoneActors["delivery-zone-editor.v1"],publisher=zoneActors["delivery-zone-publisher.v1"];
+ await mockDb.$transaction(tx=>saveCoverageDraft(tx,editor,{operationId:randomUUID(),zoneId,expectedVersion:0,baseRevisionId:null,action:"publish",name:"Accepted profile workflow",warehouseId:w.id,serviceTypes:["DOOR_TO_DOOR"],boundary:{type:"Polygon",coordinates:[[[0,0],[1,0],[1,1],[0,1],[0,0]]]},reason:"Disposable accepted editor/publisher"}));
+ const review=await mockDb.$transaction(tx=>reviewCoverage(tx,publisher,{operationId:randomUUID(),zoneId,expectedVersion:1}));
+ const frozen=review.result as {id:string;basisHash:string};
+ await mockDb.$transaction(tx=>publishCoverage(tx,publisher,{operationId:randomUUID(),reviewId:frozen.id,basisHash:frozen.basisHash}));
+ expect((await mockDb.$transaction(tx=>coverageWorkspace(tx,editor))).zones.find(row=>row.id===zoneId)?.activeAction).toBe("publish");
+ await unchanged(()=>createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:"delivery-zone-editor.v1",warehouseIds:[randomUUID()]})));
+});
+it("delivery-zone ceiling revocation blocks pending invitations without silently changing issued roles",async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:"Zone origin",location:"Synthetic"}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ const signed=await zoneOwnerRequest(a,w.id);await authorizeDeliveryZoneDelegation(mockDb,signed);
+ const accepted=await enrolled(a,{profileRevision:"delivery-zone-publisher.v1",warehouseIds:[w.id]});
+ const before=await mockDb.membershipRole.findMany({where:{membershipId:accepted.accepted.companyMembershipId}});
+ const invitation=await createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:"delivery-zone-editor.v1",warehouseIds:[w.id]}));
+ await authorizeDeliveryZoneDelegation(mockDb,await zoneOwnerRequest(a,w.id,signed.intent.operationId,"operator-revoke"));
+ await unchanged(()=>acceptCompanyInvitation(mockDb,{operationId:randomUUID(),token:invitation.token,name:"Not accepted",password:randomUUID()+"-synthetic"}));
+ expect(await mockDb.membershipRole.findMany({where:{membershipId:accepted.accepted.companyMembershipId}})).toEqual(before);
+ expect((await readOperationalDelegation(mockDb,a.actor)).profiles.some(p=>p.revision.startsWith("delivery-zone-"))).toBe(false);
+});
+async function incidentOwnerRequest(a:any,warehouseId:string,expectedAcceptanceId:string|null=null,action="operator-authorize") {
+ const membership=await mockDb.companyMembership.findUniqueOrThrow({where:{id:a.companyMembershipId}});
+ const normalized=normalizeIncidentDelegationIntent({operationId:randomUUID(),membershipId:membership.id,userId:membership.userId,tenantId:membership.tenantId,companyId:membership.companyId,tenantMembershipId:membership.tenantMembershipId,profileRevision:INCIDENT_DELEGATION_REVISION,action,profileRevisions:Object.keys(INCIDENT_PROFILES),warehouseIds:[warehouseId],expectedAcceptanceId,expectedBaseAuthorizationVersion:membership.authorizationVersion,reason:"Disposable reviewed incident ceiling"});
+ writeFileSync(registryPath,JSON.stringify({...registry,profileRevision:INCIDENT_DELEGATION_REVISION}));
+ const now=Date.now(),permit={version:1,operatorId:ONBOARDING_OPERATOR,keyFingerprint,operationId:normalized.intent.operationId,intentFingerprint:normalized.fingerprint,profileRevision:INCIDENT_DELEGATION_REVISION,issuedAt:new Date(now).toISOString(),expiresAt:new Date(now+240000).toISOString()};
+ return {intent:normalized.intent,permit,signature:sign(null,Buffer.from(canonicalOnboardingPermit(permit)),keys.privateKey).toString('base64')};
+}
+it('incident profiles require a separately signed exact ceiling and personal acceptance; legacy profiles remain unchanged',async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:'Incident origin',location:'Synthetic'}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ const invitationInput=inviteInput({profileRevision:'warehouse-receipt-reporter.v1',warehouseIds:[w.id]});
+ await unchanged(()=>createCompanyInvitation(mockDb,a.actor,invitationInput));
+ const signed=await incidentOwnerRequest(a,w.id);await authorizeWarehouseIncidentDelegation(mockDb,signed);
+ expect(await authorizeWarehouseIncidentDelegation(mockDb,signed)).toMatchObject({contract:INCIDENT_DELEGATION_REVISION});
+ expect((await readOperationalDelegation(mockDb,a.actor)).profiles.map(p=>p.revision).sort()).toEqual(["linehaul-member.v1","linehaul-warehouse-member.v1","operational-clerk.v1","operational-dispatcher.v1","operational-warehouse.v1","warehouse-case-owner.v1","warehouse-damage-reviewer.v1","warehouse-receipt-reporter.v1"].sort());
+ for(const profile of ['warehouse-receipt-reporter.v1','warehouse-case-owner.v1','warehouse-case-owner.v1','warehouse-damage-reviewer.v1'] as const){
+  const e=await enrolled(a,{profileRevision:profile,warehouseIds:[w.id]});
+  const m=await mockDb.companyMembership.findUniqueOrThrow({where:{id:e.accepted.companyMembershipId},include:{roles:{include:{role:{include:{rolePermissions:{include:{permission:true}}}}}},scopes:true}});
+  expect(m.roles.flatMap(r=>r.role.rolePermissions.map(p=>p.permission.key)).sort()).toEqual([...INCIDENT_PROFILES[profile]].sort());
+  expect(m.scopes.map(s=>s.scopeRefId)).toEqual([w.id]);
+  await unchanged(()=>mutateCompanyOperationalGrant(mockDb,a.actor,{operationId:randomUUID(),membershipId:m.id,action:'grant',profileRevision:profile,warehouseIds:[w.id],reason:'Direct incident reassignment must not bypass acceptance'}));
+ }
+ await unchanged(()=>createCompanyInvitation(mockDb,{...a.actor,companyId:randomUUID()},inviteInput({profileRevision:'warehouse-case-owner.v1',warehouseIds:[w.id]})));
+ await unchanged(()=>createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:'warehouse-case-owner.v1',warehouseIds:[randomUUID()]})));
+});
+it('incident ceiling revocation blocks pending acceptance and base authority changes cannot silently revive a ceiling',async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:'Incident origin',location:'Synthetic'}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ const signed=await incidentOwnerRequest(a,w.id);await authorizeWarehouseIncidentDelegation(mockDb,signed);
+ const inv=await createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:'warehouse-case-owner.v1',warehouseIds:[w.id]}));
+ const revoked=await incidentOwnerRequest(a,w.id,signed.intent.operationId,'operator-revoke');await authorizeWarehouseIncidentDelegation(mockDb,revoked);
+ await unchanged(()=>acceptCompanyInvitation(mockDb,{operationId:randomUUID(),token:inv.token,name:'Not accepted',password:randomUUID()+'-synthetic'}));
+ expect((await readOperationalDelegation(mockDb,a.actor)).profiles.map(p=>p.revision).sort()).toEqual(["linehaul-member.v1","linehaul-warehouse-member.v1","operational-clerk.v1","operational-dispatcher.v1","operational-warehouse.v1"].sort());
+ const renewed=await incidentOwnerRequest(a,w.id,revoked.intent.operationId);await authorizeWarehouseIncidentDelegation(mockDb,renewed);
+ writeFileSync(registryPath,JSON.stringify(registry));await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ expect((await readOperationalDelegation(mockDb,a.actor)).profiles.map(p=>p.revision).sort()).toEqual(["linehaul-member.v1","linehaul-warehouse-member.v1","operational-clerk.v1","operational-dispatcher.v1","operational-warehouse.v1"].sort());
+ await unchanged(()=>createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:'warehouse-damage-reviewer.v1',warehouseIds:[w.id]})));
+});
+it('incident owner permits reject tampering and stale acceptance identities without granting a ceiling',async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:'Incident origin',location:'Synthetic'}});await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));const signed=await incidentOwnerRequest(a,w.id);
+ await unchanged(()=>authorizeWarehouseIncidentDelegation(mockDb,{...signed,intent:{...signed.intent,warehouseIds:[randomUUID()]}}));
+ const stale=await incidentOwnerRequest(a,w.id,randomUUID());await unchanged(()=>authorizeWarehouseIncidentDelegation(mockDb,stale));
+});
+
+it('incident discovery and invitation use a SELECT-only runtime ceiling with membership serialization',async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:'Runtime incident origin',location:'Synthetic'}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ await authorizeWarehouseIncidentDelegation(mockDb,await incidentOwnerRequest(a,w.id));
+ const role='cp_ceiling_read_'+randomUUID().replace(/-/g,''),quoted='"'+role+'"';
+ const reads=['User','Organization','Tenant','TenantMembership','CompanyMembership','Role','RolePermission','MembershipRole','MembershipScope','Permission','CompanyDelegationAuthority','CompanyDelegationAction','Warehouse','CompanyInvitation'];
+ let runtime:PrismaClient|undefined;
+ try{
+  await pool.query('CREATE ROLE '+quoted+' NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE');
+  await pool.query('GRANT USAGE ON SCHEMA public TO '+quoted);
+  for(const t of reads)await pool.query('GRANT SELECT ON TABLE "'+t+'" TO '+quoted);
+  await pool.query('GRANT UPDATE (name) ON TABLE "User" TO '+quoted);
+  await pool.query('GRANT UPDATE ("authorizationVersion") ON TABLE "CompanyMembership" TO '+quoted);
+  await pool.query('GRANT UPDATE (enabled) ON TABLE "CompanyDelegationAuthority" TO '+quoted);
+  for(const t of ['CompanyInvitation','CompanyDelegationAction'])await pool.query('GRANT INSERT ON TABLE "'+t+'" TO '+quoted);
+  const client=await pool.connect();try{await client.query('BEGIN');await require('../../scripts/runtime-privileges.cjs').install(client,{profile:'warehouse-incident-delegation.v1',role,apply:true});await client.query('COMMIT');}finally{client.release();}
+  runtime=new PrismaClient({adapter:new PrismaPg({connectionString:url,max:2,options:'-c role='+role})});
+  expect((await readOperationalDelegation(runtime,a.actor)).profiles.map(p=>p.revision).sort()).toEqual(["linehaul-member.v1","linehaul-warehouse-member.v1","operational-clerk.v1","operational-dispatcher.v1","operational-warehouse.v1","warehouse-case-owner.v1","warehouse-damage-reviewer.v1","warehouse-receipt-reporter.v1"].sort());
+  const input=inviteInput({profileRevision:'warehouse-receipt-reporter.v1',warehouseIds:[w.id]});
+  const invitation=await createCompanyInvitation(runtime,a.actor,input);expect(invitation.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect((await pool.query('SELECT count(*)::int AS count FROM "CompanyInvitation" WHERE "operationId"=$1',[input.operationId])).rows[0].count).toBe(1);
+  await expect(runtime.$executeRawUnsafe('UPDATE "WarehouseIncidentDelegationCeiling" SET enabled=enabled WHERE false')).rejects.toThrow();
+  const before=await graphDigest();await expect(createCompanyInvitation(runtime,a.actor,inviteInput({profileRevision:'warehouse-case-owner.v1',warehouseIds:[randomUUID()]}))).rejects.toThrow();expect(await graphDigest()).toBe(before);
+  const held=await pool.connect();try{await held.query('BEGIN');await held.query('SELECT id FROM "CompanyMembership" WHERE id=$1 FOR UPDATE',[a.companyMembershipId]);
+   let finished=false;const waiting=readOperationalDelegation(runtime,a.actor).then(r=>{finished=true;return r});
+   await new Promise(resolve=>setTimeout(resolve,50));expect(finished).toBe(false);await held.query('ROLLBACK');expect((await waiting).profiles.map(p=>p.revision).sort()).toEqual(["linehaul-member.v1","linehaul-warehouse-member.v1","operational-clerk.v1","operational-dispatcher.v1","operational-warehouse.v1","warehouse-case-owner.v1","warehouse-damage-reviewer.v1","warehouse-receipt-reporter.v1"].sort());
+  }finally{await held.query('ROLLBACK');held.release();}
+ }finally{
+  await runtime?.$disconnect();
+  for(const t of [...reads,'WarehouseIncidentDelegationCeiling'])await pool.query('REVOKE SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER ON TABLE "'+t+'" FROM '+quoted);
+  await pool.query('REVOKE UPDATE (name) ON TABLE "User" FROM '+quoted);
+  await pool.query('REVOKE UPDATE ("authorizationVersion") ON TABLE "CompanyMembership" FROM '+quoted);
+  await pool.query('REVOKE UPDATE (enabled) ON TABLE "CompanyDelegationAuthority" FROM '+quoted);
+  await pool.query('REVOKE USAGE ON SCHEMA public FROM '+quoted);await pool.query('DROP ROLE '+quoted);
+ }
+});
+
+import {authorizeWarehouseConnectionDelegation,normalizeWarehouseConnectionDelegationIntent} from "../../src/modules/identity-access/application/company-delegation";
+import {CONNECTION_PROFILES,CONNECTION_DELEGATION_REVISION} from "../../src/modules/identity-access/application/warehouse-connection-profiles";
+import {connectionAccess} from "../../src/modules/warehouse-connections/read";
+import {saveConnection,publishConnection} from "../../src/modules/warehouse-connections/configuration";
+async function connectionOwnerRequest(a:any,warehouseId:string,expectedAcceptanceId:string|null=null,action="operator-authorize"){
+ const m=await mockDb.companyMembership.findUniqueOrThrow({where:{id:a.companyMembershipId}});
+ const normalized=normalizeWarehouseConnectionDelegationIntent({operationId:randomUUID(),membershipId:m.id,userId:m.userId,tenantId:m.tenantId,companyId:m.companyId,tenantMembershipId:m.tenantMembershipId,profileRevision:CONNECTION_DELEGATION_REVISION,action,profileRevisions:Object.keys(CONNECTION_PROFILES),warehouseIds:[warehouseId],expectedAcceptanceId,expectedBaseAuthorizationVersion:m.authorizationVersion,reason:"Disposable warehouse-connection ceiling"});
+ writeFileSync(registryPath,JSON.stringify({...registry,profileRevision:CONNECTION_DELEGATION_REVISION}));
+ const now=Date.now(),permit={version:1,operatorId:ONBOARDING_OPERATOR,keyFingerprint,operationId:normalized.intent.operationId,intentFingerprint:normalized.fingerprint,profileRevision:CONNECTION_DELEGATION_REVISION,issuedAt:new Date(now).toISOString(),expiresAt:new Date(now+240000).toISOString()};
+ return {intent:normalized.intent,permit,signature:sign(null,Buffer.from(canonicalOnboardingPermit(permit)),keys.privateKey).toString("base64")};
+}
+
+it("warehouse-connection profiles require exact owner delegation and personal acceptance without broadening roles",async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:"Connection test warehouse",location:"Synthetic"}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ await unchanged(()=>createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:"warehouse-connection-editor.v1",warehouseIds:[w.id]})));
+ const signed=await connectionOwnerRequest(a,w.id);await authorizeWarehouseConnectionDelegation(mockDb,signed);
+ const baseVersion=(await mockDb.companyMembership.findUniqueOrThrow({where:{id:a.companyMembershipId}})).authorizationVersion;
+ expect(await authorizeWarehouseConnectionDelegation(mockDb,signed)).toMatchObject({contract:CONNECTION_DELEGATION_REVISION});
+ for(const profile of Object.keys(CONNECTION_PROFILES) as (keyof typeof CONNECTION_PROFILES)[]){const e=await enrolled(a,{profileRevision:profile,warehouseIds:[w.id]});const m=await mockDb.companyMembership.findUniqueOrThrow({where:{id:e.accepted.companyMembershipId},include:{roles:{include:{role:{include:{rolePermissions:{include:{permission:true}}}}}},scopes:true}});expect(m.roles.flatMap(r=>r.role.rolePermissions.map(p=>p.permission.key)).sort()).toEqual([...CONNECTION_PROFILES[profile]].sort());expect(m.scopes.map(s=>s.scopeRefId)).toEqual([w.id]);const who={id:m.userId,membershipId:m.id,companyMembershipId:m.id,tenantMembershipId:m.tenantMembershipId,tenantId:m.tenantId,companyId:m.companyId};const access=await mockDb.$transaction(tx=>connectionAccess(tx,who));expect(access.warehouses.map(w=>w.id)).toEqual([w.id]);expect(access.capabilities).toEqual({edit:profile==="warehouse-connection-editor.v1",publish:profile==="warehouse-connection-publisher.v1"});if(profile!=="warehouse-connection-editor.v1")await expect(mockDb.$transaction(tx=>saveConnection(tx,who,{}))).rejects.toMatchObject({statusCode:403});if(profile!=="warehouse-connection-publisher.v1")await expect(mockDb.$transaction(tx=>publishConnection(tx,who,{}))).rejects.toMatchObject({statusCode:403});await unchanged(()=>mutateCompanyOperationalGrant(mockDb,a.actor,{operationId:randomUUID(),membershipId:m.id,action:"grant",profileRevision:profile,warehouseIds:[w.id],reason:"No bypass of personal acceptance"}));}
+ expect((await mockDb.companyMembership.findUniqueOrThrow({where:{id:a.companyMembershipId}})).authorizationVersion).toBe(baseVersion);
+ await unchanged(()=>createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:"warehouse-connection-editor.v1",warehouseIds:[randomUUID()]})));
+});
+it("warehouse-connection ceiling revocation blocks pending invitations without silently changing issued roles",async()=>{
+ const a=await admin(),w=await mockDb.warehouse.create({data:{tenantId:a.tenantId,name:"Zone origin",location:"Synthetic"}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ const signed=await connectionOwnerRequest(a,w.id);await authorizeWarehouseConnectionDelegation(mockDb,signed);
+ const accepted=await enrolled(a,{profileRevision:"warehouse-connection-publisher.v1",warehouseIds:[w.id]});
+ const before=await mockDb.membershipRole.findMany({where:{membershipId:accepted.accepted.companyMembershipId}});
+ const invitation=await createCompanyInvitation(mockDb,a.actor,inviteInput({profileRevision:"warehouse-connection-editor.v1",warehouseIds:[w.id]}));
+ await authorizeWarehouseConnectionDelegation(mockDb,await connectionOwnerRequest(a,w.id,signed.intent.operationId,"operator-revoke"));
+ await unchanged(()=>acceptCompanyInvitation(mockDb,{operationId:randomUUID(),token:invitation.token,name:"Not accepted",password:randomUUID()+"-synthetic"}));
+ expect(await mockDb.membershipRole.findMany({where:{membershipId:accepted.accepted.companyMembershipId}})).toEqual(before);
+ expect((await readOperationalDelegation(mockDb,a.actor)).profiles.some(p=>p.revision.startsWith("warehouse-connection-"))).toBe(false);
+});
+
+import { listPeopleAccess, readPersonAccess, readPeopleActivity } from "../../src/modules/identity-access/application/people-access";
+it("users access filters and pagination cover the company relation; exact target and authority fail closed", async()=>{
+ const a=await admin(), b=await admin(), targets=[];
+ for(let i=0;i<8;i++){
+  const t=await enrolled(a,{email:`person-${i}-${run}@example.invalid`});targets.push(t);
+  await mockDb.user.update({where:{id:t.accepted.userId},data:{name:`Person ${i}`}});
+ }
+ const foreign=await enrolled(b);
+ const first=await listPeopleAccess(mockDb,a.actor,{limit:3,page:1}), next=await listPeopleAccess(mockDb,a.actor,{limit:3,page:2});
+ expect(first.total).toBe(9);expect(next.items).toHaveLength(3);
+ expect(next.items.every(p=>!first.items.some(f=>f.membershipId===p.membershipId))).toBe(true);
+ expect((await listPeopleAccess(mockDb,a.actor,{q:'person-7-',limit:3})).items.map(p=>p.membershipId)).toEqual([targets[7].accepted.companyMembershipId]);
+ expect((await listPeopleAccess(mockDb,a.actor,{profile:'operational-clerk.v1',scope:'company',access:'active',membership:'active'})).total).toBe(8);
+ await mockDb.companyMembership.update({where:{id:targets[0].accepted.companyMembershipId},data:{status:'suspended'}});
+ expect((await listPeopleAccess(mockDb,a.actor,{membership:'suspended',access:'active'})).total).toBe(1);
+ const detail=await readPersonAccess(mockDb,a.actor,targets[1].accepted.companyMembershipId);
+ expect(detail.grants[0]).toMatchObject({label:'Clerk',canChange:true,canRevoke:true,managedBy:'You'});
+ expect((await readPersonAccess(mockDb,a.actor,targets[0].accepted.companyMembershipId)).grants[0].canRevoke).toBe(false);
+ await expect(readPersonAccess(mockDb,a.actor,foreign.accepted.companyMembershipId)).rejects.toMatchObject({statusCode:404});
+ await expect(readPeopleActivity(mockDb,a.actor,{membershipId:foreign.accepted.companyMembershipId})).rejects.toMatchObject({statusCode:404});
+ await expect(listPeopleAccess(mockDb,a.actor,{profile:'owner'})).rejects.toMatchObject({statusCode:400});
+ await expect(listPeopleAccess(mockDb,a.actor,{limit:21})).rejects.toThrow();
+ const routes=(await import('../../src/modules/identity-access/transport/fastify-routes')).default;
+ const app=Fastify({logger:false});await app.register(routes,{prefix:'/api/auth',startMailWorker:false,rateLimiter:{consume:async()=>({allowed:true,retryAfterMs:0})} as any});
+ const anonymous=await app.inject({method:'GET',url:'/api/auth/people-access'});expect(anonymous.statusCode).toBe(401);
+ const missing=await app.inject({method:'GET',url:'/api/auth/people-access/'+foreign.accepted.companyMembershipId,headers:{authorization:'Bearer '+a.login.token}});expect(missing.statusCode).toBe(404);expect(missing.headers['cache-control']).toBe('no-store');
+ const denied=await loginUser({email:targets[1].input.email,password:targets[1].pass});
+ expect((await app.inject({method:'GET',url:'/api/auth/people-access',headers:{authorization:'Bearer '+denied.token}})).statusCode).toBe(403);
+ await app.close();
+ await expect(listPeopleAccess(mockDb,{...denied.user,id:denied.user.userId},{})).rejects.toThrow();
+ await mockDb.companyDelegationAuthority.update({where:{membershipId:a.companyMembershipId},data:{enabled:false}});
+ await expect(listPeopleAccess(mockDb,a.actor,{})).rejects.toThrow();
+});
+it("users access exact version mutation journals only its grant and revokes its sessions",async()=>{
+ const a=await admin(),t=await enrolled(a),other=await enrolled(a);
+ const login=await loginUser({email:t.input.email,password:t.pass}), independent=await loginUser({email:other.input.email,password:other.pass});
+ const detail=await readPersonAccess(mockDb,a.actor,t.accepted.companyMembershipId);
+ const change={operationId:randomUUID(),membershipId:t.accepted.companyMembershipId,action:'grant',profileRevision:'operational-dispatcher.v1',warehouseIds:[],reason:'Scoped test change',expectedAuthorizationVersion:detail.person.authorizationVersion};
+ await mutateCompanyOperationalGrant(mockDb,a.actor,change);
+ expect(await hasLiveAccessSession(jwt.verify(login.token,process.env.JWT_SECRET!) as any)).toBe(false);
+ await expect(refreshUserSession({refreshToken:login.refreshToken})).rejects.toThrow();
+ expect(await hasLiveAccessSession(jwt.verify(independent.token,process.env.JWT_SECRET!) as any)).toBe(true);
+ await expect(mutateCompanyOperationalGrant(mockDb,a.actor,{...change,operationId:randomUUID(),action:'revoke'})).rejects.toMatchObject({code:'DELEGATION_TARGET_CHANGED',statusCode:409});
+ const current=await readPersonAccess(mockDb,a.actor,t.accepted.companyMembershipId);
+ await mutateCompanyOperationalGrant(mockDb,a.actor,{...change,operationId:randomUUID(),action:'revoke',expectedAuthorizationVersion:current.person.authorizationVersion});
+ expect((await readPersonAccess(mockDb,a.actor,t.accepted.companyMembershipId)).grants[0].status).toBe('revoked');
+ expect((await readPersonAccess(mockDb,a.actor,other.accepted.companyMembershipId)).grants[0].status).toBe('active');
+ const audit=await readPeopleActivity(mockDb,a.actor,{membershipId:t.accepted.companyMembershipId});
+ expect(audit.items.map(i=>i.action)).toEqual(['revoke','grant']);
+ expect(audit.items.every(i=>i.reason==='Scoped test change')).toBe(true);
+ expect(JSON.stringify(audit)).not.toMatch(/tokenHash|fingerprint|password/);
+ const revokeSelf={...change,operationId:randomUUID(),membershipId:a.companyMembershipId,action:'revoke'};
+ await unchanged(()=>mutateCompanyOperationalGrant(mockDb,a.actor,revokeSelf));
+});
+(process.env.CP_USERS_BROWSER_FIXTURE?it:it.skip)("users access browser disposable fixture",async()=>{
+ if(!process.env.CP_USERS_BROWSER_FIXTURE)return;
+ const fs=await import('node:fs');
+ const a=await admin(),names=['Samira Aliyeva','Aziz Rahimov','Kamila Saidova','Nihat Karimov','Elena Petrova','Rashad Ismaylov','Zara Morgan'];
+ const w=await mockDb.warehouse.create({data:{name:'Native Origin warehouse',location:'Synthetic fixture',tenantId:a.tenantId}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id]));
+ const b=await admin();await mockDb.organization.update({where:{id:b.companyId},data:{name:'Second fixture company'}});
+ const cross=await createCompanyInvitation(mockDb,b.actor,inviteInput({email:a.actor.email}));
+ const currentA=await loginUser({email:a.actor.email,password});
+ await acceptCompanyInvitation(mockDb,{token:cross.token,operationId:randomUUID()},currentA.token);
+ const c=await admin();await mockDb.user.update({where:{id:c.actor.id},data:{email:'directory-review@example.invalid',password:await bcrypt.hash('Synthetic-review-only!20261123',12)}});
+ await mockDb.companyDelegationAuthority.update({where:{membershipId:c.companyMembershipId},data:{enabled:false}});
+ await expect(enrolled(c)).rejects.toThrow(); // Disabled authority must never enroll a recipient.
+ const people=[];
+ for(let i=0;i<names.length;i++){
+  const t=await enrolled(a,{email:`person-${i}@example.invalid`,profileRevision:i===0?'operational-warehouse.v1':i===1?'operational-dispatcher.v1':'operational-clerk.v1',warehouseIds:i===0?[w.id]:[]});
+  await mockDb.user.update({where:{id:t.accepted.userId},data:{name:names[i]}});people.push(t);
+ }
+ await mockDb.user.update({where:{id:a.actor.id},data:{email:'users-access-review@example.invalid',password:await bcrypt.hash('Synthetic-review-only!20261123',12)}});
+ const pending=await createCompanyInvitation(mockDb,a.actor,inviteInput({email:'pending@example.invalid'}));
+ const app=Fastify({logger:false});
+ const routes=(await import('../../src/modules/identity-access/transport/fastify-routes')).default;
+ await app.register(routes,{prefix:'/api/auth',startMailWorker:false,rateLimiter:{consume:async()=>({allowed:true,retryAfterMs:0})} as any});
+ await app.listen({host:'127.0.0.1',port:4105});
+ const dir=process.env.CP_USERS_BROWSER_FIXTURE!;
+ fs.writeFileSync(join(dir,'fixture.private.json'),JSON.stringify({email:a.actor.email,password,companyId:a.companyId,membershipId:a.companyMembershipId,people:people.map(t=>({id:t.accepted.companyMembershipId,email:t.input.email,password:t.pass})),pendingId:pending.invitationId}),{mode:0o600});
+ fs.writeFileSync(join(dir,'fixture.ready'),'ready');
+ try{
+  const deadline=Date.now()+25*60*1000;
+  while(!fs.existsSync(join(dir,'fixture.done'))&&Date.now()<deadline)await new Promise(r=>setTimeout(r,500));
+  if(!fs.existsSync(join(dir,'fixture.done')))throw Error('Browser fixture timed out');
+ }finally{await app.close();}
+},26*60*1000);
+
+it("users access warehouse filters respect exact accepted ceiling and unmanaged scopes become view-only",async()=>{
+ const a=await admin(),foreign=await admin();
+ const w=await mockDb.warehouse.create({data:{name:'Native Origin warehouse',location:'Synthetic location',tenantId:a.tenantId}});
+ const other=await mockDb.warehouse.create({data:{name:'Other warehouse',location:'Synthetic location',tenantId:a.tenantId}});
+ const outside=await mockDb.warehouse.create({data:{name:'Foreign warehouse',location:'Synthetic location',tenantId:foreign.tenantId}});
+ await authorizeCompanyDelegator(mockDb,ownerRequest(a.companyMembershipId,[w.id,other.id]));
+ const t=await enrolled(a,{profileRevision:'operational-warehouse.v1',warehouseIds:[w.id]});
+ const page=await listPeopleAccess(mockDb,a.actor,{scope:w.id,profile:'operational-warehouse.v1'});
+ expect(page.items.map(i=>i.membershipId)).toEqual([t.accepted.companyMembershipId]);
+ expect((await listPeopleAccess(mockDb,a.actor,{scope:other.id})).total).toBe(0);
+ await expect(listPeopleAccess(mockDb,a.actor,{scope:outside.id})).rejects.toMatchObject({statusCode:400});
+ const detail=await readPersonAccess(mockDb,a.actor,t.accepted.companyMembershipId);
+ expect(detail.grants[0].scope).toEqual([{id:w.id,name:'Native Origin warehouse'}]);
+ expect(detail.grants[0].canChange).toBe(true);
+ await mockDb.membershipScope.create({data:{membershipId:t.accepted.companyMembershipId,scopeType:'warehouse',scopeRefId:other.id}});
+ expect((await readPersonAccess(mockDb,a.actor,t.accepted.companyMembershipId)).grants[0].canRevoke).toBe(false);
 });

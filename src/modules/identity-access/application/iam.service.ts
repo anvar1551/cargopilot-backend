@@ -4,8 +4,9 @@ import type { AppUser } from "../../../types/app-user";
 import { requireIdentityManagementContext, rejectAdministrativeMutation } from "./managementAccess";
 
 
-export async function seedSystemPermissions() {
-  for (const permission of SYSTEM_PERMISSIONS) {
+export async function seedSystemPermissions(onlyKeys?: readonly string[]) {
+  if (onlyKeys && (!onlyKeys.length || new Set(onlyKeys).size !== onlyKeys.length || onlyKeys.some(key=>!SYSTEM_PERMISSIONS.some(p=>p.key===key)))) throw Error("Unknown or duplicate catalog keys");
+  for (const permission of SYSTEM_PERMISSIONS.filter(p=>!onlyKeys||onlyKeys.includes(p.key))) {
     await prisma.permission.upsert({
       where: { key: permission.key },
       create: {

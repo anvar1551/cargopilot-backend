@@ -243,7 +243,7 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
   it.each(["refresh", "logout"])("limits %s bursts before session service effects", async (route) => {
     const service = route === "refresh"
       ? jest.spyOn(authService, "refreshUserSession").mockRejectedValue(new Error("Invalid refresh token"))
-      : jest.spyOn(authService, "revokeRefreshSession").mockResolvedValue(undefined);
+      : jest.spyOn(authService, "revokeRefreshSession").mockResolvedValue(false);
     const app = await appWith();
     try {
       for (let i = 0; i < 3; i++) {

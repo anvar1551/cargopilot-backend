@@ -9,8 +9,16 @@ import { lockRefreshContext } from "./refresh-lineage";
 import { hasLiveAccessSession } from "./access-session";
 import { authenticateControlledOperatorPermit, ONBOARDING_PROFILE_V2 } from "./tenant-onboarding";
 import { clearIdentityAccessCacheForUser } from "../access-control";
+import {managerAuthority,lockManagerOperation,approveManagerCommand,bindManagerInvitation,managerOwnsTarget} from './manager-access';
 import { DELEGATION_REVISION, OPERATIONAL_PROFILES, delegationFingerprint, operationIdSchema,
   reasonSchema, warehouseIdsSchema, type OperationalProfile } from "./operational-profiles";
+
+import { INCIDENT_PROFILES, INCIDENT_DELEGATION_REVISION, incidentProfileSchema, isIncidentProfile } from "./warehouse-incident-profiles";
+import { DELIVERY_ZONE_PROFILES, DELIVERY_ZONE_DELEGATION_REVISION, deliveryZoneProfileSchema, isDeliveryZoneProfile } from "./delivery-zone-profiles";
+import {CONNECTION_PROFILES,CONNECTION_DELEGATION_REVISION,connectionProfileSchema,isConnectionProfile} from "./warehouse-connection-profiles";
+const managedProfileSchema = z.enum(["operational-clerk.v1", "operational-dispatcher.v1", "operational-warehouse.v1", "linehaul-member.v1", "linehaul-warehouse-member.v1"]).or(incidentProfileSchema).or(deliveryZoneProfileSchema).or(connectionProfileSchema);
+type ManagedProfile = OperationalProfile | keyof typeof INCIDENT_PROFILES | keyof typeof DELIVERY_ZONE_PROFILES | keyof typeof CONNECTION_PROFILES;
+const managedProfiles = {...OPERATIONAL_PROFILES,...INCIDENT_PROFILES,...DELIVERY_ZONE_PROFILES,...CONNECTION_PROFILES};
 
 const options = { maxWait: 3000, timeout: 15000 };
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -19,9 +27,9 @@ function fail(code: string, statusCode = 403): never { throw Object.assign(new E
 type Context = { id: string; tenantId: string; companyId: string; tenantMembershipId: string; companyMembershipId: string };
 type Tx = Prisma.TransactionClient;
 type Authority = { membershipId: string; userId: string; tenantId: string; companyId: string; tenantMembershipId: string;
-  ceilingRevision: string; warehouseIds: string[]; enabled: boolean };
+  ceilingRevision: string; warehouseIds: string[]; enabled: boolean; authorizationVersion?:number;acceptedProfiles?:string[];managerAppointmentId?:string;managerAppointmentVersion?:number };
 type Invitation = { id: string; operationId: string; tenantId: string; companyId: string; inviterMembershipId: string;
-  email: string; profileRevision: OperationalProfile; warehouseIds: string[]; fingerprint: string; expiresAt: Date;
+  email: string; profileRevision: ManagedProfile; warehouseIds: string[]; fingerprint: string; expiresAt: Date;
   state: string; acceptedMembershipId: string | null };
 
 function context(actor: AppUser): Context {
@@ -60,17 +68,191 @@ async function authority(tx: Tx, c: Context, inviting = false) {
     a.companyId !== c.companyId || a.tenantMembershipId !== c.tenantMembershipId ||
     !keys(m).includes("membership.delegateOperational") || (inviting && !keys(m).includes("membership.invite")) ||
     !m.scopes.some(s => s.scopeType === "company" && s.scopeRefId === c.companyId)) fail("DELEGATION_AUTHORITY_REQUIRED");
-  return a;
+  const manager=await managerAuthority(tx,c.companyMembershipId);
+  if(manager&&JSON.stringify(manager.warehouseIds)!==JSON.stringify([...a.warehouseIds].sort()))fail('DELEGATION_MANAGER_CEILING_CHANGED');
+  return {...a,authorizationVersion:m.authorizationVersion,...(manager?{acceptedProfiles:manager.profiles,managerAppointmentId:manager.id,managerAppointmentVersion:manager.version}:{})};
 }
 async function ownedWarehouses(tx: Tx, tenantId: string, ids: string[]) {
   if (!ids.length) return;
   const rows = await tx.warehouse.findMany({ where: { id: { in: ids }, tenantId }, select: { id: true } });
   if (rows.length !== ids.length) fail("DELEGATION_FOREIGN_SCOPE");
 }
-async function withinCeiling(tx: Tx, a: Authority, profile: OperationalProfile, ids: string[]) {
-  if (!(profile in OPERATIONAL_PROFILES) || (profile === "operational-warehouse.v1") !== (ids.length > 0)) fail("DELEGATION_PROFILE_REJECTED");
+async function withinCeiling(tx: Tx, a: Authority, profile: ManagedProfile, ids: string[]) {
+  if(a.acceptedProfiles&&!a.acceptedProfiles.includes(profile))fail('DELEGATION_PROFILE_CEILING');
+  if (isIncidentProfile(profile)) { await incidentCeiling(tx,a,profile,ids); return; }
+  if (isDeliveryZoneProfile(profile)) { await deliveryZoneCeiling(tx,a,profile,ids); return; }
+  if(isConnectionProfile(profile)){await connectionCeiling(tx,a,profile,ids);return;}
+  if (!(profile in OPERATIONAL_PROFILES) || (["operational-warehouse.v1","linehaul-warehouse-member.v1"].includes(profile)) !== (ids.length > 0)) fail("DELEGATION_PROFILE_REJECTED");
   if (ids.some(id => !a.warehouseIds.includes(id))) fail("DELEGATION_SCOPE_CEILING");
   await ownedWarehouses(tx, a.tenantId, ids);
+}
+type IncidentCeiling = { membershipId:string; tenantId:string; companyId:string; profileRevisions:string[]; warehouseIds:string[]; acceptedOperationId:string; baseAuthorizationVersion:number; enabled:boolean; result: {contract?:string;profileRevisions?:string[];warehouseIds?:string[]}; action:string };
+async function incidentSchema(tx:Tx) {
+  const rows=await tx.$queryRaw<{installed:boolean}[]>`SELECT to_regclass('"WarehouseIncidentDelegationCeiling"') IS NOT NULL AS installed`;
+  return rows[0]?.installed===true;
+}
+async function loadIncidentCeiling(tx:Tx,a:Authority) {
+  if(!await incidentSchema(tx))return null;
+  // authority() already holds the same membership row lock acquired by owner
+  // ceiling changes. A second row lock here is unnecessary and would require
+  // UPDATE authority on this deliberately SELECT-only runtime projection.
+  return (await tx.$queryRaw<IncidentCeiling[]>`SELECT c.*,j.result,j.action FROM "WarehouseIncidentDelegationCeiling" c JOIN "CompanyDelegationAction" j ON j."operationId"=c."acceptedOperationId" AND j."targetMembershipId"=c."membershipId" AND j."tenantId"=c."tenantId" AND j."companyId"=c."companyId" WHERE c."membershipId"=${a.membershipId}::uuid AND c."tenantId"=${a.tenantId}::uuid AND c."companyId"=${a.companyId}::uuid AND j."operatorId"='cargopilot-bootstrap-owner'`)[0]??null;
+}
+function validIncidentCeiling(c:IncidentCeiling|null,a:Authority) {
+  return c?.enabled&&c.baseAuthorizationVersion===a.authorizationVersion&&c.action==='operator-authorize'&&c.result.contract===INCIDENT_DELEGATION_REVISION&&JSON.stringify(c.result.profileRevisions)===JSON.stringify(c.profileRevisions)&&JSON.stringify(c.result.warehouseIds)===JSON.stringify(c.warehouseIds);
+}
+async function incidentCeilingProfiles(tx:Tx,a:Authority) {
+  const c=await loadIncidentCeiling(tx,a);
+  return validIncidentCeiling(c,a)?c!.profileRevisions.filter(isIncidentProfile):[];
+}
+async function incidentCeiling(tx:Tx,a:Authority,profile:ManagedProfile,ids:string[]) {
+  const c=await loadIncidentCeiling(tx,a);
+  if(!validIncidentCeiling(c,a)||!c!.profileRevisions.includes(profile)||!ids.length||ids.some(id=>!c!.warehouseIds.includes(id)||!a.warehouseIds.includes(id)))fail('INCIDENT_DELEGATION_CEILING_REQUIRED');
+  await ownedWarehouses(tx,a.tenantId,ids);
+}
+const incidentOwnerSchema=z.object({operationId:operationIdSchema,membershipId:operationIdSchema,userId:operationIdSchema,tenantId:operationIdSchema,companyId:operationIdSchema,tenantMembershipId:operationIdSchema,
+  action:z.enum(['operator-authorize','operator-revoke']),profileRevision:z.literal(INCIDENT_DELEGATION_REVISION),
+  profileRevisions:z.array(incidentProfileSchema).min(1).max(3).transform(v=>[...new Set(v)].sort()),warehouseIds:warehouseIdsSchema.refine(v=>v.length>0),expectedAcceptanceId:operationIdSchema.nullable(),expectedBaseAuthorizationVersion:z.number().int().positive(),reason:reasonSchema}).strict();
+export function normalizeIncidentDelegationIntent(input:unknown){const intent=incidentOwnerSchema.parse(input);return{intent,fingerprint:delegationFingerprint('incident-ceiling',intent)};}
+/** Owner invocation only. Existing registry/signature/expiry checks are mandatory; no HTTP signing endpoint. */
+export async function authorizeWarehouseIncidentDelegation(db:PrismaClient,args:{intent:unknown;permit:unknown;signature:string}) {
+  const {intent:v,fingerprint}=normalizeIncidentDelegationIntent(args.intent);
+  const authenticate=()=>authenticateControlledOperatorPermit(args.permit,args.signature,v.operationId,fingerprint,INCIDENT_DELEGATION_REVISION);
+  authenticate();
+  const hint=await db.companyMembership.findUnique({where:{id:v.membershipId},select:{userId:true}});if(!hint)fail('INCIDENT_DELEGATOR_UNAVAILABLE');
+  return db.$transaction(async tx=>{
+    await lockCredentialUser(tx,hint.userId);await operationLock(tx,v.operationId);
+    const m=await member(tx,v.membershipId,true),c={id:m.userId,tenantId:m.tenantId!,companyId:m.companyId,tenantMembershipId:m.tenantMembershipId!,companyMembershipId:m.id};
+    if(c.id!==v.userId||c.tenantId!==v.tenantId||c.companyId!==v.companyId||c.tenantMembershipId!==v.tenantMembershipId)fail('INCIDENT_OWNER_CONTEXT_CONFLICT');
+    const a=await authority(tx,c,true);authenticate();
+
+    if(!await incidentSchema(tx))fail('INCIDENT_DELEGATION_MIGRATION_REQUIRED',503);
+    if(v.warehouseIds.some(id=>!a.warehouseIds.includes(id)))fail('INCIDENT_BASE_CEILING_EXCEEDED');
+    await ownedWarehouses(tx,c.tenantId,v.warehouseIds);
+    const retry=await previous(tx,v.operationId,v.action,fingerprint,c,true);if(retry)return retry;
+    if(a.authorizationVersion!==v.expectedBaseAuthorizationVersion)fail("INCIDENT_BASE_AUTHORITY_CHANGED",409);
+    const prior=(await tx.$queryRaw<{acceptedOperationId:string}[]>`SELECT "acceptedOperationId" FROM "WarehouseIncidentDelegationCeiling" WHERE "membershipId"=${m.id}::uuid FOR UPDATE`)[0];
+    if((prior?.acceptedOperationId??null)!==v.expectedAcceptanceId)fail('INCIDENT_CEILING_CHANGED',409);
+    const result={contract:INCIDENT_DELEGATION_REVISION,baseAuthorizationVersion:m.authorizationVersion+1,companyMembershipId:m.id,profileRevisions:v.profileRevisions,warehouseIds:v.warehouseIds,enabled:v.action==='operator-authorize'};
+    const verified=authenticate();await audit(tx,v.operationId,v.action,fingerprint,c,v.reason,result,m.id,true,null,verified.keyFingerprint);
+    await tx.$executeRaw`INSERT INTO "WarehouseIncidentDelegationCeiling"("membershipId","tenantId","companyId","profileRevisions","warehouseIds","acceptedOperationId","baseAuthorizationVersion",enabled) VALUES(${m.id}::uuid,${c.tenantId}::uuid,${c.companyId}::uuid,${v.profileRevisions}::text[],${v.warehouseIds}::uuid[],${v.operationId}::uuid,${result.baseAuthorizationVersion},${result.enabled}) ON CONFLICT("membershipId") DO UPDATE SET "profileRevisions"=EXCLUDED."profileRevisions","warehouseIds"=EXCLUDED."warehouseIds","acceptedOperationId"=EXCLUDED."acceptedOperationId","baseAuthorizationVersion"=EXCLUDED."baseAuthorizationVersion",enabled=EXCLUDED.enabled`;
+    if(!result.enabled)await tx.$executeRaw`UPDATE "CompanyInvitation" SET state='cancelled' WHERE "inviterMembershipId"=${m.id}::uuid AND state='pending' AND "profileRevision"=ANY(${Object.keys(INCIDENT_PROFILES)}::text[])`;
+    await revokeContextSessions(tx,m);return result;
+  },options).finally(()=>clearIdentityAccessCacheForUser(hint.userId));
+}
+type DeliveryZoneCeiling = { membershipId:string; tenantId:string; companyId:string; profileRevisions:string[]; warehouseIds:string[]; acceptedOperationId:string; baseAuthorizationVersion:number; enabled:boolean; result: {contract?:string;profileRevisions?:string[];warehouseIds?:string[]}; action:string };
+async function deliveryZoneSchema(tx:Tx) {
+  const rows=await tx.$queryRaw<{installed:boolean}[]>`SELECT to_regclass('"DeliveryZoneDelegationCeiling"') IS NOT NULL AS installed`;
+  return rows[0]?.installed===true;
+}
+async function loadDeliveryZoneCeiling(tx:Tx,a:Authority) {
+  if(!await deliveryZoneSchema(tx))return null;
+  // authority() already holds the same membership row lock acquired by owner
+  // ceiling changes. A second row lock here is unnecessary and would require
+  // UPDATE authority on this deliberately SELECT-only runtime projection.
+  return (await tx.$queryRaw<DeliveryZoneCeiling[]>`SELECT c.*,j.result,j.action FROM "DeliveryZoneDelegationCeiling" c JOIN "CompanyDelegationAction" j ON j."operationId"=c."acceptedOperationId" AND j."targetMembershipId"=c."membershipId" AND j."tenantId"=c."tenantId" AND j."companyId"=c."companyId" WHERE c."membershipId"=${a.membershipId}::uuid AND c."tenantId"=${a.tenantId}::uuid AND c."companyId"=${a.companyId}::uuid AND j."operatorId"='cargopilot-bootstrap-owner'`)[0]??null;
+}
+function validDeliveryZoneCeiling(c:DeliveryZoneCeiling|null,a:Authority) {
+  return c?.enabled&&c.baseAuthorizationVersion===a.authorizationVersion&&c.action==='operator-authorize'&&c.result.contract===DELIVERY_ZONE_DELEGATION_REVISION&&JSON.stringify(c.result.profileRevisions)===JSON.stringify(c.profileRevisions)&&JSON.stringify(c.result.warehouseIds)===JSON.stringify(c.warehouseIds);
+}
+async function deliveryZoneCeilingProfiles(tx:Tx,a:Authority) {
+  const c=await loadDeliveryZoneCeiling(tx,a);
+  return validDeliveryZoneCeiling(c,a)?c!.profileRevisions.filter(isDeliveryZoneProfile):[];
+}
+async function deliveryZoneCeiling(tx:Tx,a:Authority,profile:ManagedProfile,ids:string[]) {
+  const c=await loadDeliveryZoneCeiling(tx,a);
+  if(!validDeliveryZoneCeiling(c,a)||!c!.profileRevisions.includes(profile)||!ids.length||ids.some(id=>!c!.warehouseIds.includes(id)||!a.warehouseIds.includes(id)))fail('DELIVERY_ZONE_DELEGATION_CEILING_REQUIRED');
+  await ownedWarehouses(tx,a.tenantId,ids);
+}
+const deliveryZoneOwnerSchema=z.object({operationId:operationIdSchema,membershipId:operationIdSchema,userId:operationIdSchema,tenantId:operationIdSchema,companyId:operationIdSchema,tenantMembershipId:operationIdSchema,
+  action:z.enum(['operator-authorize','operator-revoke']),profileRevision:z.literal(DELIVERY_ZONE_DELEGATION_REVISION),
+  profileRevisions:z.array(deliveryZoneProfileSchema).min(1).max(3).transform(v=>[...new Set(v)].sort()),warehouseIds:warehouseIdsSchema.refine(v=>v.length>0),expectedAcceptanceId:operationIdSchema.nullable(),expectedBaseAuthorizationVersion:z.number().int().positive(),reason:reasonSchema}).strict();
+export function normalizeDeliveryZoneDelegationIntent(input:unknown){const intent=deliveryZoneOwnerSchema.parse(input);return{intent,fingerprint:delegationFingerprint('deliveryZone-ceiling',intent)};}
+/** Owner invocation only. Existing registry/signature/expiry checks are mandatory; no HTTP signing endpoint. */
+export async function authorizeDeliveryZoneDelegation(db:PrismaClient,args:{intent:unknown;permit:unknown;signature:string}) {
+  const {intent:v,fingerprint}=normalizeDeliveryZoneDelegationIntent(args.intent);
+  const authenticate=()=>authenticateControlledOperatorPermit(args.permit,args.signature,v.operationId,fingerprint,DELIVERY_ZONE_DELEGATION_REVISION);
+  authenticate();
+  const hint=await db.companyMembership.findUnique({where:{id:v.membershipId},select:{userId:true}});if(!hint)fail('DELIVERY_ZONE_DELEGATOR_UNAVAILABLE');
+  return db.$transaction(async tx=>{
+    await lockCredentialUser(tx,hint.userId);await operationLock(tx,v.operationId);
+    const m=await member(tx,v.membershipId,true),c={id:m.userId,tenantId:m.tenantId!,companyId:m.companyId,tenantMembershipId:m.tenantMembershipId!,companyMembershipId:m.id};
+    if(c.id!==v.userId||c.tenantId!==v.tenantId||c.companyId!==v.companyId||c.tenantMembershipId!==v.tenantMembershipId)fail('DELIVERY_ZONE_OWNER_CONTEXT_CONFLICT');
+    const a=await authority(tx,c,true);authenticate();
+
+    if(!await deliveryZoneSchema(tx))fail('DELIVERY_ZONE_DELEGATION_MIGRATION_REQUIRED',503);
+    if(v.warehouseIds.some(id=>!a.warehouseIds.includes(id)))fail('DELIVERY_ZONE_BASE_CEILING_EXCEEDED');
+    await ownedWarehouses(tx,c.tenantId,v.warehouseIds);
+    const retry=await previous(tx,v.operationId,v.action,fingerprint,c,true);if(retry)return retry;
+    if(a.authorizationVersion!==v.expectedBaseAuthorizationVersion)fail("DELIVERY_ZONE_BASE_AUTHORITY_CHANGED",409);
+    const prior=(await tx.$queryRaw<{acceptedOperationId:string}[]>`SELECT "acceptedOperationId" FROM "DeliveryZoneDelegationCeiling" WHERE "membershipId"=${m.id}::uuid FOR UPDATE`)[0];
+    if((prior?.acceptedOperationId??null)!==v.expectedAcceptanceId)fail('DELIVERY_ZONE_CEILING_CHANGED',409);
+    const result={contract:DELIVERY_ZONE_DELEGATION_REVISION,baseAuthorizationVersion:m.authorizationVersion,companyMembershipId:m.id,profileRevisions:v.profileRevisions,warehouseIds:v.warehouseIds,enabled:v.action==='operator-authorize'};
+    const verified=authenticate();await audit(tx,v.operationId,v.action,fingerprint,c,v.reason,result,m.id,true,null,verified.keyFingerprint);
+    await tx.$executeRaw`INSERT INTO "DeliveryZoneDelegationCeiling"("membershipId","tenantId","companyId","profileRevisions","warehouseIds","acceptedOperationId","baseAuthorizationVersion",enabled) VALUES(${m.id}::uuid,${c.tenantId}::uuid,${c.companyId}::uuid,${v.profileRevisions}::text[],${v.warehouseIds}::uuid[],${v.operationId}::uuid,${result.baseAuthorizationVersion},${result.enabled}) ON CONFLICT("membershipId") DO UPDATE SET "profileRevisions"=EXCLUDED."profileRevisions","warehouseIds"=EXCLUDED."warehouseIds","acceptedOperationId"=EXCLUDED."acceptedOperationId","baseAuthorizationVersion"=EXCLUDED."baseAuthorizationVersion",enabled=EXCLUDED.enabled`;
+    if(!result.enabled)await tx.$executeRaw`UPDATE "CompanyInvitation" SET state='cancelled' WHERE "inviterMembershipId"=${m.id}::uuid AND state='pending' AND "profileRevision"=ANY(${Object.keys(DELIVERY_ZONE_PROFILES)}::text[])`;
+    // This supplement changes no membership role or scope. Fresh ceiling checks
+    // authorize each invitation; advancing the shared membership version would
+    // invalidate unrelated accepted linehaul delegation chains.
+    return result;
+  },options).finally(()=>clearIdentityAccessCacheForUser(hint.userId));
+}
+type WarehouseConnectionCeiling = { membershipId:string; tenantId:string; companyId:string; profileRevisions:string[]; warehouseIds:string[]; acceptedOperationId:string; baseAuthorizationVersion:number; enabled:boolean; result: {contract?:string;profileRevisions?:string[];warehouseIds?:string[]}; action:string };
+async function connectionSchema(tx:Tx) {
+  const rows=await tx.$queryRaw<{installed:boolean}[]>`SELECT to_regclass('"WarehouseConnectionDelegationCeiling"') IS NOT NULL AS installed`;
+  return rows[0]?.installed===true;
+}
+async function loadWarehouseConnectionCeiling(tx:Tx,a:Authority) {
+  if(!await connectionSchema(tx))return null;
+  // authority() already holds the same membership row lock acquired by owner
+  // ceiling changes. A second row lock here is unnecessary and would require
+  // UPDATE authority on this deliberately SELECT-only runtime projection.
+  return (await tx.$queryRaw<WarehouseConnectionCeiling[]>`SELECT c.*,j.result,j.action FROM "WarehouseConnectionDelegationCeiling" c JOIN "CompanyDelegationAction" j ON j."operationId"=c."acceptedOperationId" AND j."targetMembershipId"=c."membershipId" AND j."tenantId"=c."tenantId" AND j."companyId"=c."companyId" WHERE c."membershipId"=${a.membershipId}::uuid AND c."tenantId"=${a.tenantId}::uuid AND c."companyId"=${a.companyId}::uuid AND j."operatorId"='cargopilot-bootstrap-owner'`)[0]??null;
+}
+function validWarehouseConnectionCeiling(c:WarehouseConnectionCeiling|null,a:Authority) {
+  return c?.enabled&&c.baseAuthorizationVersion===a.authorizationVersion&&c.action==='operator-authorize'&&c.result.contract===CONNECTION_DELEGATION_REVISION&&JSON.stringify(c.result.profileRevisions)===JSON.stringify(c.profileRevisions)&&JSON.stringify(c.result.warehouseIds)===JSON.stringify(c.warehouseIds);
+}
+async function connectionCeilingProfiles(tx:Tx,a:Authority) {
+  const c=await loadWarehouseConnectionCeiling(tx,a);
+  return validWarehouseConnectionCeiling(c,a)?c!.profileRevisions.filter(isConnectionProfile):[];
+}
+async function connectionCeiling(tx:Tx,a:Authority,profile:ManagedProfile,ids:string[]) {
+  const c=await loadWarehouseConnectionCeiling(tx,a);
+  if(!validWarehouseConnectionCeiling(c,a)||!c!.profileRevisions.includes(profile)||!ids.length||ids.some(id=>!c!.warehouseIds.includes(id)||!a.warehouseIds.includes(id)))fail('CONNECTION_DELEGATION_CEILING_REQUIRED');
+  await ownedWarehouses(tx,a.tenantId,ids);
+}
+const connectionOwnerSchema=z.object({operationId:operationIdSchema,membershipId:operationIdSchema,userId:operationIdSchema,tenantId:operationIdSchema,companyId:operationIdSchema,tenantMembershipId:operationIdSchema,
+  action:z.enum(['operator-authorize','operator-revoke']),profileRevision:z.literal(CONNECTION_DELEGATION_REVISION),
+  profileRevisions:z.array(connectionProfileSchema).min(1).max(3).transform(v=>[...new Set(v)].sort()),warehouseIds:warehouseIdsSchema.refine(v=>v.length>0),expectedAcceptanceId:operationIdSchema.nullable(),expectedBaseAuthorizationVersion:z.number().int().positive(),reason:reasonSchema}).strict();
+export function normalizeWarehouseConnectionDelegationIntent(input:unknown){const intent=connectionOwnerSchema.parse(input);return{intent,fingerprint:delegationFingerprint('connection-ceiling',intent)};}
+/** Owner invocation only. Existing registry/signature/expiry checks are mandatory; no HTTP signing endpoint. */
+export async function authorizeWarehouseConnectionDelegation(db:PrismaClient,args:{intent:unknown;permit:unknown;signature:string}) {
+  const {intent:v,fingerprint}=normalizeWarehouseConnectionDelegationIntent(args.intent);
+  const authenticate=()=>authenticateControlledOperatorPermit(args.permit,args.signature,v.operationId,fingerprint,CONNECTION_DELEGATION_REVISION);
+  authenticate();
+  const hint=await db.companyMembership.findUnique({where:{id:v.membershipId},select:{userId:true}});if(!hint)fail('CONNECTION_DELEGATOR_UNAVAILABLE');
+  return db.$transaction(async tx=>{
+    await lockCredentialUser(tx,hint.userId);await operationLock(tx,v.operationId);
+    const m=await member(tx,v.membershipId,true),c={id:m.userId,tenantId:m.tenantId!,companyId:m.companyId,tenantMembershipId:m.tenantMembershipId!,companyMembershipId:m.id};
+    if(c.id!==v.userId||c.tenantId!==v.tenantId||c.companyId!==v.companyId||c.tenantMembershipId!==v.tenantMembershipId)fail('CONNECTION_OWNER_CONTEXT_CONFLICT');
+    const a=await authority(tx,c,true);authenticate();
+
+    if(!await connectionSchema(tx))fail('CONNECTION_DELEGATION_MIGRATION_REQUIRED',503);
+    if(v.warehouseIds.some(id=>!a.warehouseIds.includes(id)))fail('CONNECTION_BASE_CEILING_EXCEEDED');
+    await ownedWarehouses(tx,c.tenantId,v.warehouseIds);
+    const retry=await previous(tx,v.operationId,v.action,fingerprint,c,true);if(retry)return retry;
+    if(a.authorizationVersion!==v.expectedBaseAuthorizationVersion)fail("CONNECTION_BASE_AUTHORITY_CHANGED",409);
+    const prior=(await tx.$queryRaw<{acceptedOperationId:string}[]>`SELECT "acceptedOperationId" FROM "WarehouseConnectionDelegationCeiling" WHERE "membershipId"=${m.id}::uuid FOR UPDATE`)[0];
+    if((prior?.acceptedOperationId??null)!==v.expectedAcceptanceId)fail('CONNECTION_CEILING_CHANGED',409);
+    const result={contract:CONNECTION_DELEGATION_REVISION,baseAuthorizationVersion:m.authorizationVersion,companyMembershipId:m.id,profileRevisions:v.profileRevisions,warehouseIds:v.warehouseIds,enabled:v.action==='operator-authorize'};
+    const verified=authenticate();await audit(tx,v.operationId,v.action,fingerprint,c,v.reason,result,m.id,true,null,verified.keyFingerprint);
+    await tx.$executeRaw`INSERT INTO "WarehouseConnectionDelegationCeiling"("membershipId","tenantId","companyId","profileRevisions","warehouseIds","acceptedOperationId","baseAuthorizationVersion",enabled) VALUES(${m.id}::uuid,${c.tenantId}::uuid,${c.companyId}::uuid,${v.profileRevisions}::text[],${v.warehouseIds}::uuid[],${v.operationId}::uuid,${result.baseAuthorizationVersion},${result.enabled}) ON CONFLICT("membershipId") DO UPDATE SET "profileRevisions"=EXCLUDED."profileRevisions","warehouseIds"=EXCLUDED."warehouseIds","acceptedOperationId"=EXCLUDED."acceptedOperationId","baseAuthorizationVersion"=EXCLUDED."baseAuthorizationVersion",enabled=EXCLUDED.enabled`;
+    if(!result.enabled)await tx.$executeRaw`UPDATE "CompanyInvitation" SET state='cancelled' WHERE "inviterMembershipId"=${m.id}::uuid AND state='pending' AND "profileRevision"=ANY(${Object.keys(CONNECTION_PROFILES)}::text[])`;
+    // This supplement changes no membership role or scope. Fresh ceiling checks
+    // authorize each invitation; advancing the shared membership version would
+    // invalidate unrelated accepted linehaul delegation chains.
+    return result;
+  },options).finally(()=>clearIdentityAccessCacheForUser(hint.userId));
 }
 async function operationLock(tx: Tx, id: string) {
   await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(${"company-delegation:" + id},0))) AS held`;
@@ -142,17 +324,19 @@ export async function authorizeCompanyDelegator(db: PrismaClient, args: { intent
 }
 
 const inviteSchema = z.object({ operationId: operationIdSchema, email: emailSchema,
-  profileRevision: z.enum(["operational-clerk.v1", "operational-dispatcher.v1", "operational-warehouse.v1"]),
-  warehouseIds: warehouseIdsSchema, reason: reasonSchema }).strict();
+  profileRevision: managedProfileSchema,
+  warehouseIds: warehouseIdsSchema, reason: reasonSchema,approvalId:operationIdSchema.optional(),approvalContext:operationIdSchema.optional() }).strict();
 export async function createCompanyInvitation(db: PrismaClient, actor: AppUser, input: unknown) {
-  const c = context(actor), v = inviteSchema.parse(input);
+  const c = context(actor), {approvalId,approvalContext,...v} = inviteSchema.parse(input);
   if (v.email === actor.email?.trim().toLowerCase()) fail("DELEGATION_SELF_CHANGE");
   const fingerprint = delegationFingerprint("invite", { ...c, ...v }), token = randomBytes(32).toString("base64url");
   return db.$transaction(async tx => {
+    await lockManagerOperation(tx,c.companyMembershipId);
     await lockCredentialUser(tx, c.id); await operationLock(tx, v.operationId);
     const a = await authority(tx, c, true); await withinCeiling(tx, a, v.profileRevision, v.warehouseIds);
     if ((await member(tx, c.companyMembershipId)).user.email.toLowerCase() === v.email) fail("DELEGATION_SELF_CHANGE");
     const old = await previous(tx, v.operationId, "invite", fingerprint, c); if (old) return old; // Raw token never persisted/recovered.
+    await approveManagerCommand(tx,c,'invite',v,{approvalId,approvalContext});
     const rows = await tx.$queryRaw<Array<{ id: string; expiresAt: Date }>>`INSERT INTO "CompanyInvitation" ("operationId","tenantId","companyId","inviterMembershipId",email,"profileRevision","warehouseIds",fingerprint,"tokenHash","expiresAt")
       VALUES (${v.operationId}::uuid,${c.tenantId}::uuid,${c.companyId}::uuid,${c.companyMembershipId}::uuid,${v.email},${v.profileRevision},${v.warehouseIds}::uuid[],${fingerprint},${digest(token)},CURRENT_TIMESTAMP+interval '72 hours') RETURNING id,"expiresAt"`;
     const result = { invitationId: rows[0].id, expiresAt: rows[0].expiresAt.toISOString(), delivery: "token-returned-once" };
@@ -182,6 +366,7 @@ export async function acceptCompanyInvitation(db: PrismaClient, input: unknown, 
     // Routing hint only. State must be reloaded after acquiring inviter authority.
     const hint = (await tx.$queryRaw<Invitation[]>`SELECT * FROM "CompanyInvitation" WHERE "tokenHash"=${digest(v.token)}`)[0];
     if (!hint) fail("INVITATION_UNAVAILABLE");
+    await lockManagerOperation(tx,hint.inviterMembershipId);
     let inv = hint;
     await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(${"tenant-onboarding-email:" + inv.email},0))) AS held`;
     let user = await tx.user.findFirst({ where: { email: { equals: inv.email, mode: "insensitive" } }, select: { id: true, email: true } });
@@ -201,6 +386,8 @@ export async function acceptCompanyInvitation(db: PrismaClient, input: unknown, 
     const locked = (await tx.$queryRaw<Invitation[]>`SELECT * FROM "CompanyInvitation" WHERE id=${hint.id}::uuid AND "tokenHash"=${digest(v.token)} FOR UPDATE`)[0];
     if (!locked || locked.email !== hint.email || locked.inviterMembershipId !== hint.inviterMembershipId) fail("INVITATION_CONTEXT_CONFLICT");
     inv = locked;
+    if(a.managerAppointmentId&&((inv as Invitation&{managerAppointmentId?:string;managerAppointmentVersion?:number}).managerAppointmentId!==a.managerAppointmentId||
+      (inv as Invitation&{managerAppointmentVersion?:number}).managerAppointmentVersion!==a.managerAppointmentVersion))fail('INVITATION_PARENT_CHANGED');
     if (inv.tenantId !== c.tenantId || inv.companyId !== c.companyId) fail("INVITATION_CONTEXT_CONFLICT");
     await withinCeiling(tx, a, inv.profileRevision, inv.warehouseIds);
     if (user?.id === inviter.userId) fail("DELEGATION_SELF_CHANGE");
@@ -218,6 +405,7 @@ export async function acceptCompanyInvitation(db: PrismaClient, input: unknown, 
     const tm = await tx.tenantMembership.upsert({ where: { tenantId_userId: { tenantId: c.tenantId, userId: user.id } }, create: { tenantId: c.tenantId, userId: user.id }, update: {} });
     if (tm.status !== "active") fail("INVITATION_TENANT_MEMBERSHIP_UNAVAILABLE");
     const m = await tx.companyMembership.create({ data: { tenantId: c.tenantId, companyId: c.companyId, userId: user.id, tenantMembershipId: tm.id } });
+    await bindManagerInvitation(tx,c.companyMembershipId);
     await applyProfile(tx, m.id, inv.profileRevision, inv.warehouseIds, { creating: true });
     const changed = await tx.$executeRaw`UPDATE "CompanyInvitation" SET state='accepted',"acceptedMembershipId"=${m.id}::uuid WHERE id=${inv.id}::uuid AND state='pending'`;
     if (changed !== 1) fail("INVITATION_STATE_CONFLICT", 409);
@@ -228,21 +416,23 @@ export async function acceptCompanyInvitation(db: PrismaClient, input: unknown, 
 }
 
 export async function cancelCompanyInvitation(db: PrismaClient, actor: AppUser, input: unknown) {
-  const c = context(actor), v = z.object({ operationId: operationIdSchema, invitationId: operationIdSchema, reason: reasonSchema }).strict().parse(input);
+  const c = context(actor), {approvalId,approvalContext,...v} = z.object({ operationId: operationIdSchema, invitationId: operationIdSchema, reason: reasonSchema,approvalId:operationIdSchema.optional(),approvalContext:operationIdSchema.optional() }).strict().parse(input);
   const fingerprint = delegationFingerprint("cancel", { ...c, ...v });
   return db.$transaction(async tx => {
+    await lockManagerOperation(tx,c.companyMembershipId);
     await lockCredentialUser(tx, c.id); await operationLock(tx, v.operationId); await authority(tx, c, true);
     const inv = (await tx.$queryRaw<Invitation[]>`SELECT * FROM "CompanyInvitation" WHERE id=${v.invitationId}::uuid AND "tenantId"=${c.tenantId}::uuid AND "companyId"=${c.companyId}::uuid AND "inviterMembershipId"=${c.companyMembershipId}::uuid FOR UPDATE`)[0];
     if (!inv) fail("INVITATION_UNAVAILABLE");
     const old = await previous(tx, v.operationId, "cancel", fingerprint, c); if (old) return old;
     if (inv.state !== "pending") fail("INVITATION_STATE_CONFLICT", 409);
+    await approveManagerCommand(tx,c,'cancel',v,{approvalId,approvalContext});
     await tx.$executeRaw`UPDATE "CompanyInvitation" SET state='cancelled' WHERE id=${inv.id}::uuid`;
     const result = { invitationId: inv.id, state: "cancelled" };
     await audit(tx, v.operationId, "cancel", fingerprint, c, v.reason, result, null); return result;
   }, options);
 }
 
-async function applyProfile(tx: Tx, membershipId: string, profile: OperationalProfile, warehouseIds: string[], mode: { creating: true } | { authority: Authority }) {
+async function applyProfile(tx: Tx, membershipId: string, profile: ManagedProfile, warehouseIds: string[], mode: { creating: true } | { authority: Authority }) {
   const creating = "creating" in mode;
   const m = await member(tx, membershipId, true);
   const current = (await tx.$queryRaw<any[]>`SELECT * FROM "CompanyOperationalGrant" WHERE "membershipId"=${m.id}::uuid FOR UPDATE`)[0];
@@ -251,9 +441,9 @@ async function applyProfile(tx: Tx, membershipId: string, profile: OperationalPr
   if (current) assertManagedScopes(m, current);
   // Replacements remove the existing managed access, so authority must cover
   // that access as well as the requested profile. Disabled grants have no scopes.
-  if (current?.enabled && "authority" in mode) await withinCeiling(tx, mode.authority, current.profileRevision, current.warehouseIds);
+  if (current?.enabled && "authority" in mode) await withinCeiling(tx, mode.authority, current.profileRevision as ManagedProfile, current.warehouseIds);
   await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtextextended(${"operational-role:" + m.companyId + ":" + profile},0))) AS held`;
-  const role = await staticRole(tx, m.companyId, profile, OPERATIONAL_PROFILES[profile]);
+  const role = await staticRole(tx, m.companyId, profile, managedProfiles[profile]);
   await tx.membershipRole.deleteMany({ where: { membershipId: m.id } });
   await tx.membershipScope.deleteMany({ where: { membershipId: m.id } });
   await tx.membershipRole.create({ data: { membershipId: m.id, roleId: role.id } });
@@ -271,7 +461,8 @@ function assertManagedScopes(m: Awaited<ReturnType<typeof member>>, grant: { ena
 // Shared server membership primitives confer no delegation authority.
 export const companyMembershipPrimitives = Object.freeze({ context, member, keys, agrees, operationLock, revokeContextSessions, staticRole });
 const mutationSchema = z.object({ operationId: operationIdSchema, membershipId: operationIdSchema,
-  action: z.enum(["grant", "revoke"]), profileRevision: z.enum(["operational-clerk.v1", "operational-dispatcher.v1", "operational-warehouse.v1"]), warehouseIds: warehouseIdsSchema, reason: reasonSchema }).strict();
+  action: z.enum(["grant", "revoke"]), profileRevision: managedProfileSchema, warehouseIds: warehouseIdsSchema, reason: reasonSchema,
+  expectedAuthorizationVersion: z.number().int().positive().optional(),approvalId:operationIdSchema.optional(),approvalContext:operationIdSchema.optional() }).strict();
 
 const discoveryQuery = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20),
   cursor: z.string().max(512).optional(), invitationId: operationIdSchema.optional() }).strict();
@@ -299,8 +490,8 @@ export async function readOperationalDelegation(db: PrismaClient, actor: AppUser
   return db.$transaction(async tx => {
     const a = await authority(tx, c);
     return { ceilingRevision: a.ceilingRevision, companyMembershipId: c.companyMembershipId,
-      profiles: Object.keys(OPERATIONAL_PROFILES).map(revision => ({ revision,
-        scopeKind: revision === "operational-warehouse.v1" ? "warehouse" : "company" })),
+      stepUpRequired:!!a.managerAppointmentId,profiles: (a.acceptedProfiles??[...Object.keys(OPERATIONAL_PROFILES),...await incidentCeilingProfiles(tx,a),...await deliveryZoneCeilingProfiles(tx,a),...await connectionCeilingProfiles(tx,a)]).map(revision => ({ revision,
+        scopeKind: ["operational-warehouse.v1","linehaul-warehouse-member.v1"].includes(revision) || isIncidentProfile(revision) || isDeliveryZoneProfile(revision) || isConnectionProfile(revision) ? "warehouse" : "company" })),
       canInvite: keys(await member(tx, c.companyMembershipId)).includes("membership.invite") };
   }, options);
 }
@@ -347,8 +538,9 @@ export async function listOperationalGrants(db: PrismaClient, actor: AppUser, in
           m.tenantMembershipId !== g.tenantMembershipId || m.roles.some(r => r.roleId !== g.roleId) ||
           (await tx.companyDelegationAuthority.findUnique({ where: { membershipId: m.id }, select: { membershipId: true } }))) continue;
         assertManagedScopes(m, g);
-        if (g.enabled) await withinCeiling(tx, a, g.profileRevision as OperationalProfile, g.warehouseIds);
-        else if (!(g.profileRevision in OPERATIONAL_PROFILES) || g.warehouseIds.some(id => !a.warehouseIds.includes(id))) continue;
+        if (g.enabled) await withinCeiling(tx, a, g.profileRevision as ManagedProfile, g.warehouseIds);
+        else if (!(g.profileRevision in managedProfiles) || g.warehouseIds.some(id => !a.warehouseIds.includes(id))) continue;
+        if(!await managerOwnsTarget(tx,c.companyMembershipId,m.id))continue;
         items.push({ membershipId: m.id, name: g.member.user.name, email: m.user.email,
           profileRevision: g.profileRevision, warehouseIds: g.warehouseIds, enabled: g.enabled, managed: true });
       } catch (error) {
@@ -359,11 +551,12 @@ export async function listOperationalGrants(db: PrismaClient, actor: AppUser, in
   }, options);
 }
 export async function mutateCompanyOperationalGrant(db: PrismaClient, actor: AppUser, input: unknown) {
-  const c = context(actor), v = mutationSchema.parse(input);
+  const c = context(actor), {approvalId,approvalContext,...v} = mutationSchema.parse(input);
   const target = await db.companyMembership.findUnique({ where: { id: v.membershipId }, select: { userId: true } });
   if (!target || target.userId === c.id) fail("DELEGATION_TARGET_REJECTED");
   const fingerprint = delegationFingerprint(v.action, { ...c, ...v });
   return db.$transaction(async tx => {
+    await lockManagerOperation(tx,c.companyMembershipId);
     for (const id of [c.id, target.userId].sort()) await lockCredentialUser(tx, id);
     await operationLock(tx, v.operationId); const a = await authority(tx, c);
     await withinCeiling(tx, a, v.profileRevision, v.warehouseIds);
@@ -371,6 +564,13 @@ export async function mutateCompanyOperationalGrant(db: PrismaClient, actor: App
     if (m.tenantId !== c.tenantId || m.companyId !== c.companyId) fail("DELEGATION_FOREIGN_TARGET");
     if ((await tx.$queryRaw<any[]>`SELECT 1 FROM "CompanyDelegationAuthority" WHERE "membershipId"=${m.id}::uuid`).length) fail("DELEGATION_TARGET_IS_DELEGATOR");
     const old = await previous(tx, v.operationId, v.action, fingerprint, c); if (old) return old;
+    if(!await managerOwnsTarget(tx,c.companyMembershipId,m.id))fail('DELEGATION_OTHER_MANAGER_TARGET');
+    if (v.expectedAuthorizationVersion !== undefined && m.authorizationVersion !== v.expectedAuthorizationVersion)
+      fail('DELEGATION_TARGET_CHANGED',409);
+    if (v.action === "grant" && isIncidentProfile(v.profileRevision)) fail("INCIDENT_INVITATION_ACCEPTANCE_REQUIRED",409);
+    if (v.action === "grant" && isDeliveryZoneProfile(v.profileRevision)) fail("DELIVERY_ZONE_INVITATION_ACCEPTANCE_REQUIRED",409);
+    if (v.action === "grant" && isConnectionProfile(v.profileRevision)) fail("CONNECTION_INVITATION_ACCEPTANCE_REQUIRED",409);
+    await approveManagerCommand(tx,c,'grant',v,{approvalId,approvalContext});
     if (v.action === "grant") await applyProfile(tx, m.id, v.profileRevision, v.warehouseIds, { authority: a });
     else {
       const grant = (await tx.$queryRaw<any[]>`SELECT * FROM "CompanyOperationalGrant" WHERE "membershipId"=${m.id}::uuid FOR UPDATE`)[0];
@@ -385,3 +585,6 @@ export async function mutateCompanyOperationalGrant(db: PrismaClient, actor: App
     await audit(tx, v.operationId, v.action, fingerprint, c, v.reason, result, m.id); return result;
   }, options).finally(() => clearIdentityAccessCacheForUser(target.userId));
 }
+
+// Read adapters reuse these exact guards; they confer no additional mutation authority.
+export const operationalReadGuards = { authority, withinCeiling, assertManagedScopes, managedProfiles, incidentCeilingProfiles, deliveryZoneCeilingProfiles, connectionCeilingProfiles };

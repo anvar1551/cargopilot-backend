@@ -29,7 +29,7 @@ export async function revokeRecordedSuccessors(tx: Prisma.TransactionClient, cla
       tenantMembershipId: claims.tenantMembershipId, companyId: claims.companyId } },
   };
   const origin = await tx.userRefreshSession.findFirst({ where, select: identitySelect });
-  if (!origin) return;
+  if (!origin) return false;
   if (origin.id !== claims.sid || origin.userId !== claims.id || origin.tenantId !== claims.tenantId ||
       origin.tenantMembershipId !== claims.tenantMembershipId || origin.companyMembershipId !== claims.companyMembershipId
       || origin.companyMembership?.companyId !== claims.companyId) throw invalid();
@@ -56,15 +56,15 @@ export async function revokeRecordedSuccessors(tx: Prisma.TransactionClient, cla
     return rows[0];
   };
   let node = await load(origin.id, tokenHash);
-  if (!node) return;
+  if (!node) return false;
   const ids: string[] = [], seen = new Set<string>();
-  let expectedDepth = node.rotationDepth;
+  let expectedDepth = node.rotationDepth, expectedLive = 0;
   while (node) {
     if (seen.has(node.id) || ids.length > MAX_REFRESH_ROTATION_DEPTH || !Number.isInteger(node.rotationDepth) ||
         node.rotationDepth !== expectedDepth || node.rotationDepth < 0 || node.rotationDepth > MAX_REFRESH_ROTATION_DEPTH ||
         node.userId !== origin.userId || node.tenantId !== origin.tenantId || node.tenantMembershipId !== origin.tenantMembershipId ||
         node.companyMembershipId !== origin.companyMembershipId) throw invalid();
-    seen.add(node.id); ids.push(node.id);
+    seen.add(node.id); ids.push(node.id); if (!node.revokedAt) expectedLive++;
     if (!node.replacedBySessionId) { if (node.replacementDepth !== null) throw invalid(); break; }
     if (!node.revokedAt || node.replacementDepth !== node.rotationDepth + 1 || node.replacementDepth > MAX_REFRESH_ROTATION_DEPTH) throw invalid();
     expectedDepth = node.replacementDepth;
@@ -75,8 +75,10 @@ export async function revokeRecordedSuccessors(tx: Prisma.TransactionClient, cla
   const revoked = await tx.userRefreshSession.updateMany({ where: { id: { in: ids }, userId: origin.userId,
     tenantId: origin.tenantId, tenantMembershipId: origin.tenantMembershipId, companyMembershipId: origin.companyMembershipId,
     revokedAt: null, companyMembership: where.companyMembership }, data: { revokedAt: new Date() } });
+  if (revoked.count !== expectedLive) throw invalid();
   // The lineage lock serializes competing accepted logouts. No-op retries emit no duplicate event.
   if (revoked.count > 0) await tx.credentialSecurityEvent.create({ data: { actorUserId: origin.userId,
     tenantId: origin.tenantId!, tenantMembershipId: origin.tenantMembershipId!, companyMembershipId: origin.companyMembershipId!,
     companyId: origin.companyMembership!.companyId, action: "LOGOUT_ACCEPTED" } });
+  return true;
 }

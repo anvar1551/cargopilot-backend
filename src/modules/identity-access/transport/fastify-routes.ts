@@ -6,10 +6,13 @@ import { proposeIssuingEntity, decideIssuingEntity, readIssuingEntityProposal, r
 import { recordAuthRejection, AuthRejectionCode } from "./auth-rejection-diagnostics";
 import { ADMINISTRATIVE_CONTAINMENT } from "../application/managementAccess";
 import prisma from "../../../config/prismaClient";
+import { passwordRecoveryRoutes } from './password-recovery.routes';
+import type { RecoveryConfig } from '../application/password-recovery/config';
 import { createCompanyInvitation, acceptCompanyInvitation, cancelCompanyInvitation, mutateCompanyOperationalGrant,
   readOperationalDelegation, listOperationalWarehouses, listCompanyInvitations, listOperationalGrants } from "../application/company-delegation";
 import { FastifyPluginAsync, FastifyReply } from "fastify";
 import { z } from "zod";
+import { listPeopleAccess, readPersonAccess, readPeopleActivity } from '../application/people-access';
 import { fastifyAuth } from "./fastify-auth";
 import {
   changeUserPassword,
@@ -70,6 +73,8 @@ const changePasswordSchema = z
 
 export type IdentityAccessRouteOptions = {
   rateLimiter?: AbuseRateLimiter;
+  recoveryConfig?: RecoveryConfig | null;
+  startMailWorker?: boolean;
 };
 
 const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async (
@@ -92,6 +97,12 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
     };
   };
   const rateLimiter = options.rateLimiter ?? createAbuseRateLimiter();
+  await fastify.register((await import('./company-control.routes')).companyControlRoutes,{rateLimiter});
+  if(process.env.CARGOPILOT_IDENTITY_SECURITY_ENABLED==='true'){
+    const securityRoutes=(await import('./identity-security.routes')).default;
+    await fastify.register(securityRoutes,{rateLimiter,startMailWorker:options.startMailWorker});
+  }
+  await fastify.register(passwordRecoveryRoutes, { rateLimiter, recoveryConfig: options.recoveryConfig, startMailWorker: options.startMailWorker });
   const authWindowMs = readPositiveIntegerEnv("AUTH_RATE_LIMIT_WINDOW_MS", 15 * 60 * 1_000);
   const ipLimit = (purpose: string, limit: number) => observedAuthLimit({
     purpose,
@@ -140,6 +151,7 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
     try {
       const body = (request.body ?? {}) as Record<string, unknown>;
       const result = await loginUser({
+        allowMfa:true,
         email: String(body.email ?? ""),
         password: String(body.password ?? ""),
         companyMembershipId: body.companyMembershipId == null ? null : String(body.companyMembershipId),
@@ -201,6 +213,9 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
         return reply.code(401).send(INVALID_SESSION_RESPONSE);
       }
       reportRejection("REFRESH_UNAVAILABLE");
+      if(process.env.NODE_ENV==='test'&&process.env.CARGOPILOT_IDENTITY_SECURITY_DIAGNOSTICS==='true')console.warn(JSON.stringify({event:'refresh_unavailable',
+        errorType:err?.name,code:err?.code,reason:String(err?.message).match(/permission denied for (?:table|schema) [A-Za-z_]+/)?.[0]??
+          ['MFA_ASSURANCE_REQUIRED','IDENTITY_ASSURANCE_REQUIRED'].find(m=>String(err?.message).includes(m))??'unavailable'}));
       return reply.code(500).send({ error: "Session refresh failed" });
     }
   });
@@ -211,7 +226,15 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
   }, async (request, reply) => {
     try {
       const dto = logoutSchema.parse(request.body ?? {});
-      await revokeRefreshSession(dto.refreshToken);
+      const strict = request.headers['x-cargopilot-logout-contract'] === 'logout.v1';
+      const requestId = request.headers['x-cargopilot-correlation'];
+      if (strict && (typeof requestId !== 'string' || !/^[0-9a-f-]{36}$/i.test(requestId)))
+        return reply.code(400).send({ error: 'Logout confirmation identity required' });
+      const confirmed = await revokeRefreshSession(dto.refreshToken);
+      if (strict) {
+        if (!confirmed) return reply.code(401).send({ error: 'Logout not confirmed', requestId });
+        return reply.send({ ok: true, revocation: { contract: 'logout.v1', requestId, confirmed: true } });
+      }
       return reply.send({ ok: true });
     } catch (err: any) {
       if (err instanceof z.ZodError) {
@@ -224,7 +247,13 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
   });
 
   fastify.get("/me", { preHandler: fastifyAuth() }, async (request, reply) => {
-    return reply.send({ user: request.user });
+    reply.header('Cache-Control','no-store');
+    const actor=request.user;
+    if(!actor?.companyId||!actor.tenantId)return reply.code(403).send({error:'Selected workspace unavailable'});
+    try{
+      const company=await prisma.organization.findFirst({where:{id:actor.companyId,tenantId:actor.tenantId,isActive:true,type:'company'},select:{name:true}});
+      return reply.send({ user: actor, workspace: company?{companyName:company.name}:null });
+    }catch{return reply.code(503).send({error:'Workspace unavailable'});}
   });
 
   fastify.post("/change-password", {
@@ -329,10 +358,19 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
   const delegationError = (reply: FastifyReply, error: unknown) => {
     const e = error as { statusCode?: number; code?: string };
     const code = typeof e?.code === "string" && /^(DELEGATION_|INVITATION_|FINANCIAL_|ENTITY_SETUP_|CASH_CAPABILITY_)[A-Z_]+$/.test(e.code) ? e.code : "DELEGATION_REQUEST_REJECTED";
-    if (e?.statusCode === 404 && code === "ENTITY_SETUP_PROPOSAL_NOT_FOUND") return reply.code(404).send({ error: code, code });
+    if (e?.statusCode === 404 && ["ENTITY_SETUP_PROPOSAL_NOT_FOUND", "DELEGATION_PERSON_UNAVAILABLE"].includes(code)) return reply.code(404).send({ error: code, code });
     return reply.code([400, 401, 403, 409].includes(e?.statusCode ?? 0) ? e.statusCode! : error instanceof z.ZodError ? 400 : 500).send({ error: code, code });
   };
   const privateReply = async (_request: unknown, reply: FastifyReply) => { reply.header("Cache-Control", "no-store"); };
+  fastify.get('/people-access',{onRequest:privateReply,preHandler:fastifyAuth({permission:'membership.delegateOperational'})},async(request,reply)=>{
+    try{return await listPeopleAccess(prisma,request.user!,request.query);}catch(e){return delegationError(reply,e);}
+  });
+  fastify.get('/people-access/activity',{onRequest:privateReply,preHandler:fastifyAuth({permission:'membership.delegateOperational'})},async(request,reply)=>{
+    try{return await readPeopleActivity(prisma,request.user!,request.query);}catch(e){return delegationError(reply,e);}
+  });
+  fastify.get('/people-access/:membershipId',{onRequest:privateReply,preHandler:fastifyAuth({permission:'membership.delegateOperational'})},async(request,reply)=>{
+    try{return await readPersonAccess(prisma,request.user!,(request.params as {membershipId:string}).membershipId);}catch(e){return delegationError(reply,e);}
+  });
   fastify.get("/company-invitations", { onRequest: privateReply, preHandler: fastifyAuth({ permission: "membership.invite" }) }, async (request, reply) => {
     try { return await listCompanyInvitations(prisma, request.user!, request.query); } catch(e) { return delegationError(reply,e); }
   });

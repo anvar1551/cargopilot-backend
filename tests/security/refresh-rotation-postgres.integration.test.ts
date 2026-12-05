@@ -142,11 +142,13 @@ it("lineage PostgreSQL cross-user/tenant/company, partial-null, merge and immuta
   expect(before.find(row => row.id === original.sid)!.replacedBySessionId).toBe(successor);
 });
 it("lineage PostgreSQL logout wins against a rotation held after successful prechecks", async () => {
-  const original = await accepted(), businessBefore = await sessionBusinessCounts(), originalTransaction = mockPrisma.$transaction.bind(mockPrisma);
+  const original = await accepted(), separate = await accepted(), businessBefore = await sessionBusinessCounts(), originalTransaction = mockPrisma.$transaction.bind(mockPrisma);
   let enter!: () => void, release!: () => void; const entered = new Promise<void>(resolve => { enter = resolve; }), gate = new Promise<void>(resolve => { release = resolve; }); let calls = 0;
   const deadline = setTimeout(() => release(), 5000); const spy = jest.spyOn(mockPrisma, "$transaction").mockImplementation(async (fn: any, options: any) => { if (++calls === 1) { enter(); await gate; } return originalTransaction(fn, options); });
   const rotation = refreshUserSession({ refreshToken: original.token }); rotation.catch(() => undefined);
-  try { await entered; await revokeRefreshSession(original.token); const before = await rows(); release(); await expect(rotation).rejects.toThrow("revoked"); expect(await rows()).toEqual(before); expect(await sessionBusinessCounts()).toEqual(businessBefore); }
+  try { await entered; await revokeRefreshSession(original.token); const before = await rows(); release(); await expect(rotation).rejects.toThrow("revoked"); expect(await rows()).toEqual(before); expect(await sessionBusinessCounts()).toEqual(businessBefore);
+    expect((await protectedHttp(accessFor(original.sid))).status).toBe(401);expect(await refreshDenied(original.token)).toBe(true);
+    expect((await protectedHttp(accessFor(separate.sid))).status).toBe(200);expect((await refreshUserSession({refreshToken:separate.token})).token).toBeTruthy(); }
   finally { release(); clearTimeout(deadline); await Promise.allSettled([rotation]); spy.mockRestore(); }
 });
 it("lineage PostgreSQL logout waiting on committed rotation reloads and revokes the new successor", async () => {
@@ -159,12 +161,15 @@ it("lineage PostgreSQL logout waiting on committed rotation reloads and revokes 
       return new Proxy(target.userRefreshSession, { get(model: any, method) { if (method !== "create") return model[method]; return async (args: any) => { const result = await model.create(args); enter(); await gate; return result; }; } }); } });
     return fn(proxy);
   }, options));
-  const rotation = refreshUserSession({ refreshToken: original.token }); rotation.catch(() => undefined); let logout: Promise<void> | undefined;
+  const rotation = refreshUserSession({ refreshToken: original.token }); rotation.catch(() => undefined); let logout: Promise<unknown> | undefined;
   try {
     await entered; logout = revokeRefreshSession(original.token); logout.catch(() => undefined);
     let observed = false; const until = Date.now() + 1500;
-    while (Date.now() < until) { const waiting = await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory'"); if (waiting.rows[0].n > 0) { observed = true; break; } await new Promise(resolve => setTimeout(resolve, 25)); }
+    while (Date.now() < until) { const waiting = await pool.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'"); if (waiting.rows[0].n > 0) { observed = true; break; } await new Promise(resolve => setTimeout(resolve, 25)); }
     expect(observed).toBe(true); release(); const issued = await rotation; await logout; const after = await rows(); expect(after).toHaveLength(before.length + 1); expect(after.find(row => row.id === original.sid)!.replacedBySessionId).toBe(refreshSid(issued.refreshToken)); expect(after.find(row => row.id === refreshSid(issued.refreshToken))!.revokedAt).not.toBeNull(); expect(after.find(row => row.id === separate.sid)!.revokedAt).toBeNull(); expect(await sessionBusinessCounts()).toEqual(businessBefore);
+    for(const token of [accessFor(original.sid),issued.token])expect((await protectedHttp(token)).status).toBe(401);
+    for(const token of [original.token,issued.refreshToken])expect(await refreshDenied(token)).toBe(true);
+    expect((await protectedHttp(accessFor(separate.sid))).status).toBe(200);expect((await refreshUserSession({refreshToken:separate.token})).token).toBeTruthy();
   } finally { release(); clearTimeout(deadline); await Promise.allSettled([rotation, ...(logout ? [logout] : [])]); spy.mockRestore(); }
 });
 it("lineage PostgreSQL final logout write failure rolls back all revocation and retains retryable chain", async () => {
@@ -179,6 +184,29 @@ const passwordActor: any = { ...context, membershipId: context.companyMembership
 const oldPassword = "synthetic-native-old-password", newPassword = "synthetic-native-new-password";
 const passwordChange = () => changeUserPassword({ actor: passwordActor, currentPassword: oldPassword, newPassword });
 const passwordLogin = (password = oldPassword) => loginUser({ email: fixture.users.find(user => user.id === context.id)!.email, password, companyMembershipId: context.companyMembershipId });
+function accessFor(sid:string){return jwt.sign({...context,membershipId:context.companyMembershipId,sid,tokenType:'access'},secret,{expiresIn:300});}
+async function refreshDenied(refreshToken:string){try{await refreshUserSession({refreshToken});return false;}catch{return true;}}
+it.each(['predecessor','successor'])("logout receipt PostgreSQL confirms %s lineage after rotation, rejects both credentials and preserves an independent session",async selection=>withCredentials(async()=>{
+ const {default:routes}=await import('../../src/modules/identity-access/transport/fastify-routes');
+ const app=Fastify();
+ await app.register(routes,{prefix:'/api/auth',startMailWorker:false,rateLimiter:{consume:async()=>({count:1,resetAfterMs:1000,allowed:true,limit:100,remaining:99,backend:'local' as const})}});
+ try{
+  const login=await passwordLogin(),separate=await passwordLogin();
+  const next=await refreshUserSession({refreshToken:login.refreshToken});
+  const requestId=randomUUID(),headers={'x-cargopilot-logout-contract':'logout.v1','x-cargopilot-correlation':requestId};
+  const token=selection==='predecessor'?login.refreshToken:next.refreshToken;
+  const response=await app.inject({method:'POST',url:'/api/auth/logout',headers,payload:{refreshToken:token}});
+  expect(response.statusCode).toBe(200);expect(response.json()).toEqual({ok:true,revocation:{contract:'logout.v1',requestId,confirmed:true}});
+  for(const token of [login.token,next.token])expect((await protectedHttp(token)).status).toBe(401);
+  for(const refreshToken of [login.refreshToken,next.refreshToken])await expect(refreshUserSession({refreshToken})).rejects.toThrow('revoked');
+  expect((await protectedHttp(separate.token)).status).toBe(200);
+  expect((await refreshUserSession({refreshToken:separate.refreshToken})).token).toBeTruthy();
+  expect((await app.inject({method:'POST',url:'/api/auth/logout',headers,payload:{refreshToken:token}})).statusCode).toBe(200);
+  const invalid=jwt.sign({...jwt.decode(token) as object,sid:randomUUID()},secret);
+  const denied=await app.inject({method:'POST',url:'/api/auth/logout',headers,payload:{refreshToken:invalid}});
+  expect(denied.statusCode).toBe(401);expect(denied.json()).not.toHaveProperty('revocation.confirmed',true);
+ }finally{await app.close();}
+}));
 async function withCredentials(work: () => Promise<void>) {
   const original = await mockPrisma.user.findUniqueOrThrow({ where: { id: context.id }, select: { password: true } });
   await mockPrisma.user.update({ where: { id: context.id }, data: { password: bcrypt.hashSync(oldPassword, 4) } });
@@ -274,6 +302,8 @@ it("access PostgreSQL actual issued SID, recorded rotations and successor logout
   const rotated = await refreshUserSession({ refreshToken: login.refreshToken }), twice = await refreshUserSession({ refreshToken: rotated.refreshToken });
   expect((await protectedHttp(login.token)).status).toBe(200); expect((await protectedHttp(twice.token)).status).toBe(200);
   await revokeRefreshSession(rotated.refreshToken);
+  await expect(refreshUserSession({ refreshToken: login.refreshToken })).rejects.toThrow("revoked");
+  await expect(refreshUserSession({ refreshToken: twice.refreshToken })).rejects.toThrow("revoked");
   for (const token of [login.token,rotated.token,twice.token]) { const response = await protectedHttp(token); expect(response).toEqual({status:401,body:{error:"Unauthorized"},effects:0}); }
   expect((await protectedHttp(separate.token)).status).toBe(200); expect(await sessionBusinessCounts()).toEqual(business);
 }));
@@ -298,8 +328,8 @@ it("access PostgreSQL fresh owner suspension and expired terminal session deny p
   expect(await hasLiveAccessSession(accessClaims(login.token))).toBe(false); expect((await protectedHttp(login.token)).effects).toBe(0); expect(await sessionBusinessCounts()).toEqual(business);
 }));
 
-type Peer = { child: ChildProcess; port: number; emit: () => Promise<void>; close: () => Promise<void> };
-async function startSocketPeer(): Promise<Peer> {
+type Peer = { child: ChildProcess; port: number; emit: (orderId?:string) => Promise<void>; close: () => Promise<void> };
+async function startSocketPeer(recipient:string=context.id): Promise<Peer> {
   const env: NodeJS.ProcessEnv = { NODE_ENV:"test", JWT_SECRET:secret, CARGOPILOT_WORKER_TEST_DATABASE_URL:url, CARGOPILOT_WORKER_RUN_ID:runId };
   for(const key of ["PATH","SystemRoot","TEMP","TMP","USERPROFILE","APPDATA","LOCALAPPDATA"]) if(process.env[key]) env[key]=process.env[key];
   const child=fork(path.join(__dirname,"socket-session-process.ts"),[],{execArgv:["-r","ts-node/register/transpile-only"],env,stdio:["ignore","pipe","pipe","ipc"]});
@@ -311,7 +341,7 @@ async function startSocketPeer(): Promise<Peer> {
     const onExit=()=>{cleanup();reject(Error("Socket process exited"));}; const cleanup=()=>{clearTimeout(timer);child.off("message",onMessage);child.off("exit",onExit);}; child.on("message",onMessage);child.on("exit",onExit);
   });
   const close=async()=>{ if(child.exitCode!==null) return; const ended=new Promise<void>(resolve=>child.once("exit",()=>resolve())); child.send({kind:"shutdown"}); const timer=setTimeout(()=>child.kill(),5000); try{await ended;}finally{clearTimeout(timer);} };
-  try { const ready=await waitMessage(m=>m.kind==='ready',15000); return {child,port:ready.port,close,emit:async()=>{const request=randomUUID(),done=waitMessage(m=>m.kind==='done'&&m.request===request,10000);child.send({kind:"emit-order",request,userId:context.id,payload:{orderId:ids.orders.transAsiaUz,status:"assigned",updatedAt:new Date().toISOString()}});await done;}}; }
+  try { const ready=await waitMessage(m=>m.kind==='ready',15000); return {child,port:ready.port,close,emit:async(orderId:string=ids.orders.transAsiaUz)=>{const request=randomUUID(),done=waitMessage(m=>m.kind==='done'&&m.request===request,10000);child.send({kind:"emit-order",request,userId:recipient,payload:{orderId,status:"assigned",updatedAt:new Date().toISOString()}});await done;}}; }
   catch(error){await close();throw error;}
 }
 type Wire = { ws: any; events: string[]; closed: Promise<void> };
@@ -324,26 +354,42 @@ async function connectWire(peer:Peer,token:string):Promise<Wire> {
   }); return {ws,events,closed};
 }
 async function awaitClosed(wire:Wire,ms=7500){let timer:NodeJS.Timeout|undefined;try{await Promise.race([wire.closed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Revoked socket did not close")),ms);})]);}finally{if(timer)clearTimeout(timer);}}
-async function withSocketPeers(work:(peers:Peer[],wires:Wire[])=>Promise<void>){const peers:Peer[]=[],wires:Wire[]=[];try{peers.push(await startSocketPeer());peers.push(await startSocketPeer());await work(peers,wires);}finally{for(const wire of wires)wire.ws.terminate();await Promise.all(peers.map(peer=>peer.close()));}}
+async function withSocketPeers(work:(peers:Peer[],wires:Wire[])=>Promise<void>,recipient:string=context.id){const peers:Peer[]=[],wires:Wire[]=[];try{peers.push(await startSocketPeer(recipient));peers.push(await startSocketPeer(recipient));await work(peers,wires);}finally{for(const wire of wires)wire.ws.terminate();await Promise.all(peers.map(peer=>peer.close()));}}
+import {syntheticDriverOwner} from './driver-provisioning.fixture';
+import {authorizeCompanyDriverDelegator,createCompanyDriverInvitation,acceptCompanyDriverInvitation,mutateCompanyDriverEligibility} from '../../src/modules/identity-access/application/driver-delegation';
+import {SYSTEM_PERMISSIONS} from '../../src/modules/identity-access/permission-registry';
 async function enableSyntheticDriver(){
-  const permission=await mockPrisma.permission.upsert({where:{key:"drivers.telemetry"},create:{key:"drivers.telemetry",resource:"drivers",action:"telemetry",description:"Synthetic transport test"},update:{}});
-  const role=await mockPrisma.role.create({data:{companyId:context.companyId,code:"synthetic_transport_driver",name:"Synthetic transport driver",isSystem:false}});
-  await mockPrisma.membershipRole.create({data:{membershipId:context.companyMembershipId,roleId:role.id}});
+  await mockPrisma.permission.createMany({data:SYSTEM_PERMISSIONS,skipDuplicates:true});
+  if(!await mockPrisma.membershipScope.findFirst({where:{membershipId:context.companyMembershipId,scopeType:'company',scopeRefId:context.companyId}}))await mockPrisma.membershipScope.create({data:{membershipId:context.companyMembershipId,scopeType:'company',scopeRefId:context.companyId}});
+  const owner=syntheticDriverOwner(),email=randomUUID()+'@example.invalid';let driver;
+  try{await authorizeCompanyDriverDelegator(mockPrisma,owner.request(context.companyMembershipId,['local-driver.v1']));
+   const administrator=await passwordLogin(),actor={...administrator.user,id:administrator.user.userId} as import('../../src/types/app-user').AppUser;
+   const invitation=await createCompanyDriverInvitation(mockPrisma,actor,{operationId:randomUUID(),email,profileRevision:'local-driver.v1',reason:'Synthetic legitimate notification eligibility'});
+   driver=await acceptCompanyDriverInvitation(mockPrisma,{operationId:randomUUID(),token:invitation.token,name:'Synthetic notification driver',password:oldPassword});
+  }finally{owner.cleanup();}
   const previous=await mockPrisma.order.findUniqueOrThrow({where:{id:ids.orders.transAsiaUz},select:{assignedDriverId:true}});
-  const grant=await mockPrisma.rolePermission.upsert({where:{roleId_permissionId:{roleId:role.id,permissionId:permission.id}},create:{roleId:role.id,permissionId:permission.id},update:{}});
-  await mockPrisma.order.update({where:{id:ids.orders.transAsiaUz},data:{assignedDriverId:context.id}});
-  return async()=>{await mockPrisma.order.update({where:{id:ids.orders.transAsiaUz},data:previous});await mockPrisma.rolePermission.delete({where:{roleId_permissionId:{roleId:grant.roleId,permissionId:grant.permissionId}}});await mockPrisma.membershipRole.delete({where:{membershipId_roleId:{membershipId:context.companyMembershipId,roleId:role.id}}});await mockPrisma.role.delete({where:{id:role.id}});};
+  await mockPrisma.order.update({where:{id:ids.orders.transAsiaUz},data:{assignedDriverId:driver.userId}});
+  expect(await mockPrisma.membershipScope.count({where:{membershipId:driver.companyMembershipId}})).toBe(0);
+  return {driver,login:()=>loginUser({email,password:oldPassword,companyMembershipId:driver.companyMembershipId}),revoke:async()=>{const administrator=await passwordLogin();await mutateCompanyDriverEligibility(mockPrisma,{...administrator.user,id:administrator.user.userId} as import('../../src/types/app-user').AppUser,{operationId:randomUUID(),membershipId:driver.companyMembershipId,action:'revoke',profileRevision:'local-driver.v1',reason:'Synthetic notification eligibility revocation'});},restore:async()=>{await mockPrisma.order.update({where:{id:ids.orders.transAsiaUz},data:previous});}};
 }
+it('socket transport PostgreSQL foreign order and revoked accepted driver produce no delivery or business writes',async()=>withCredentials(async()=>{
+ const fixture=await enableSyntheticDriver();try{await withSocketPeers(async(peers,wires)=>{
+  const login=await fixture.login();wires.push(await connectWire(peers[0],login.token));const before=await sessionBusinessCounts();
+  await peers[0].emit(ids.orders.unrelated);await peers[0].emit(ids.orders.transAsiaDe);await new Promise(r=>setTimeout(r,100));expect(wires[0].events).toEqual(['driver:realtime:ready']);expect(await sessionBusinessCounts()).toEqual(before);
+  await peers[0].emit();await new Promise(r=>setTimeout(r,100));expect(wires[0].events.filter(e=>e==='driver:order-updated')).toHaveLength(1);
+  await fixture.revoke();const counts=await sessionBusinessCounts();await peers[0].emit();await awaitClosed(wires[0]);expect(wires[0].events.filter(e=>e==='driver:order-updated')).toHaveLength(1);expect(await sessionBusinessCounts()).toEqual(counts);await expect(connectWire(peers[1],login.token)).rejects.toThrow('Unauthorized');
+ },fixture.driver.userId);}finally{await fixture.restore();}
+}));
 it("socket transport PostgreSQL two independent processes deny successor-logout delivery to existing sockets but retain a separate root",async()=>withCredentials(async()=>{
-  const restore=await enableSyntheticDriver();try{await withSocketPeers(async(peers,wires)=>{
-    const login=await passwordLogin(), separate=await passwordLogin();for(const peer of peers)wires.push(await connectWire(peer,login.token));wires.push(await connectWire(peers[1],separate.token));
+  const fixture=await enableSyntheticDriver();try{await withSocketPeers(async(peers,wires)=>{
+    const login=await fixture.login(), separate=await fixture.login();for(const peer of peers)wires.push(await connectWire(peer,login.token));wires.push(await connectWire(peers[1],separate.token));
     for(const peer of peers)await peer.emit(); await new Promise(resolve=>setTimeout(resolve,100));expect(wires.every(wire=>wire.events.includes("driver:order-updated"))).toBe(true);
     const rotated=await refreshUserSession({refreshToken:login.refreshToken}); for(const peer of peers)await peer.emit();
     await revokeRefreshSession(login.refreshToken); const counts=wires.map(wire=>wire.events.filter(event=>event==='driver:order-updated').length);
     for(const peer of peers)await peer.emit();await Promise.all(wires.slice(0,2).map(wire=>awaitClosed(wire)));await new Promise(resolve=>setTimeout(resolve,100));
     expect(wires[0].events.filter(event=>event==='driver:order-updated')).toHaveLength(counts[0]);expect(wires[1].events.filter(event=>event==='driver:order-updated')).toHaveLength(counts[1]);expect(wires[2].events.filter(event=>event==='driver:order-updated')).toHaveLength(counts[2]+1);
     await expect(connectWire(peers[0],rotated.token)).rejects.toThrow("Unauthorized");
-  });}finally{await restore();}
+  },fixture.driver.userId);}finally{await fixture.restore();}
 }));
 it("socket transport PostgreSQL password change disconnects existing idle sessions in two processes without a business emit",async()=>withCredentials(async()=>{
   await withSocketPeers(async(peers,wires)=>{const login=await passwordLogin();for(const peer of peers)wires.push(await connectWire(peer,login.token));await passwordChange();await Promise.all(wires.map(wire=>awaitClosed(wire)));expect(wires.every(wire=>!wire.events.includes('driver:order-updated'))).toBe(true);});

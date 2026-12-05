@@ -1,4 +1,5 @@
 import bcrypt from "bcryptjs";
+import {managerAdmits} from './manager-access';
 import type { AppUser } from "../../../types/app-user";
 import { requireIdentityManagementContext, rejectAdministrativeMutation } from "./managementAccess";
 import jwt from "jsonwebtoken";
@@ -9,6 +10,8 @@ import { RefreshTokenPayload } from "../types";
 import { lockCredentialUser } from "./credential-lock";
 import { lockRefreshContext, revokeRecordedSuccessors, MAX_REFRESH_ROTATION_DEPTH, refreshLineageTransactionOptions } from "./refresh-lineage";
 import { clearIdentityAccessCacheForUser, loadAccessSnapshot } from "../access-control";
+import {identitySecurityEnabled,startMfa,passwordAssurance,persistAssurance,readAssurance,claimMfa,identityHint,assertBusinessIdentityState,type Assurance} from './mfa-runtime';
+import type {AccessSnapshot} from '../types';
 
 // Synthetic credential, never an account: missing users still incur a password check.
 const MISSING_USER_PASSWORD_HASH = bcrypt.hashSync("CargoPilot authentication timing sentinel", 10);
@@ -24,7 +27,12 @@ function getRefreshTokenSecret() {
 }
 
 function getAccessTokenTtl() {
-  return process.env.ACCESS_TOKEN_TTL || "12h";
+  const match = /^(\d+)(s|m|h|d)$/.exec(process.env.ACCESS_TOKEN_TTL || "15m");
+  if (!match) throw new Error("Invalid access token lifetime");
+  const scale = { s: 1, m: 60, h: 3600, d: 86400 }[match[2] as "s" | "m" | "h" | "d"];
+  const seconds = Number(match[1]) * scale;
+  if (!Number.isSafeInteger(seconds) || seconds < 1) throw new Error("Invalid access token lifetime");
+  return Math.min(seconds, 15 * 60);
 }
 
 function getRefreshTokenTtl() {
@@ -244,11 +252,13 @@ async function createRefreshSession(args: TenantSessionContext & {
 }
 
 async function issueAuthSession(args: TenantSessionContext & {
+  assurance?:Assurance;
   predecessor?: { id: string; depth: number };
   userAgent?: string | null;
   ipAddress?: string | null;
 }, tx: Prisma.TransactionClient | typeof prisma = prisma) {
   const { refreshToken, sessionId } = await createRefreshSession(args, tx);
+  if(args.assurance)await persistAssurance(tx as Prisma.TransactionClient,sessionId,args.assurance);
   const token = signAccessToken({
     sid: sessionId,
     id: args.userId,
@@ -266,14 +276,18 @@ async function issueAuthSession(args: TenantSessionContext & {
   };
 }
 
-export async function loginUser(args: {
+export type LoginArgs = {
   email: string;
   password: string;
   companyMembershipId?: string | null;
   membershipId?: string | null;
   userAgent?: string | null;
   ipAddress?: string | null;
-}) {
+};
+export type BusinessLogin={token:string;refreshToken:string;accessTokenExpiresInSec:number;user:AccessSnapshot};
+export function loginUser(args:LoginArgs&{allowMfa:true}):Promise<BusinessLogin|Awaited<ReturnType<typeof startMfa>>>;
+export function loginUser(args:LoginArgs&{allowMfa?:false}):Promise<BusinessLogin>;
+export async function loginUser(args:LoginArgs&{allowMfa?:boolean}):Promise<BusinessLogin|Awaited<ReturnType<typeof startMfa>>> {
   const email = String(args.email || "").trim().toLowerCase();
   const password = String(args.password || "");
   if (!email || !password) throw new Error("Invalid email or password");
@@ -284,6 +298,12 @@ export async function loginUser(args: {
   });
   const ok = await bcrypt.compare(password, user?.password ?? MISSING_USER_PASSWORD_HASH);
   if (!user || !ok) throw new Error("Invalid email or password");
+  if(identitySecurityEnabled()){
+    const state=await prisma.$queryRaw<Array<{maintenance_state:string|null;maintenance_version:string|null}>>`SELECT
+      to_jsonb(u)->>'maintenance_state' AS maintenance_state,to_jsonb(u)->>'maintenance_version' AS maintenance_version
+      FROM identity_security.user_state u WHERE user_id=${user.id}::uuid`;
+    if(state.length!==1)throw Error('Identity state unavailable');assertBusinessIdentityState(state[0]);
+  }
 
   const companyMembershipId = String(args.companyMembershipId ?? "").trim();
   const compatibilityMembershipId = String(args.membershipId ?? "").trim();
@@ -291,6 +311,15 @@ export async function loginUser(args: {
     throw new InvalidMembershipSelectionError();
   }
   const context = await resolveLoginContext(user.id, companyMembershipId || compatibilityMembershipId);
+  if(!await managerAdmits(prisma,context.companyMembershipId))throw Error('Delegated access is unavailable');
+  if(identitySecurityEnabled()){
+    const policy=await prisma.$queryRaw<Array<{required_mfa:boolean}>>`SELECT required_mfa FROM identity_security.user_state WHERE user_id=${user.id}::uuid`;
+    if(policy.length!==1)throw Error('Identity state unavailable');
+    if(policy[0].required_mfa){
+      if(!args.allowMfa)throw Error('MFA continuation required');
+      return startMfa(user.id,user.password,context.companyMembershipId);
+    }
+  }
 
   clearIdentityAccessCacheForUser(user.id);
   const access = await loadAccessSnapshot({
@@ -307,7 +336,8 @@ export async function loginUser(args: {
     const locked = await lockCredentialUser(tx, user.id);
     if (locked.password !== user.password) throw new Error("Invalid email or password");
     if (!sameSelectedContext(await resolveStoredContext(user.id, context.companyMembershipId, tx), context)) throw new InvalidMembershipSelectionError();
-    const accepted = await issueAuthSession({ ...context, userAgent: args.userAgent ?? null, ipAddress: args.ipAddress ?? null }, tx);
+    const assurance=identitySecurityEnabled()?await passwordAssurance(tx,user.id,locked.password):undefined;
+    const accepted = await issueAuthSession({ ...context,assurance, userAgent: args.userAgent ?? null, ipAddress: args.ipAddress ?? null }, tx);
     await tx.credentialSecurityEvent.create({ data: { actorUserId: context.userId,
       tenantId: context.tenantId, tenantMembershipId: context.tenantMembershipId,
       companyId: context.companyId, companyMembershipId: context.companyMembershipId, action: "LOGIN_ACCEPTED" } });
@@ -375,7 +405,8 @@ export async function refreshUserSession(args: {
   if (!Number.isInteger(session.rotationDepth) || session.rotationDepth < 0 || session.rotationDepth >= MAX_REFRESH_ROTATION_DEPTH ||
       session.replacedBySessionId || session.replacementDepth !== null) throw new Error("Refresh session requires fresh login");
   const next = await prisma.$transaction(async (tx) => {
-    await lockCredentialUser(tx, context.userId);
+    const credential=await lockCredentialUser(tx, context.userId);
+    const assurance=identitySecurityEnabled()?await readAssurance(tx,context.userId,session.id,credential.password):undefined;
     await lockRefreshContext(tx, context);
     const consumedAt = new Date();
     const revoked = await tx.userRefreshSession.updateMany({
@@ -412,6 +443,7 @@ export async function refreshUserSession(args: {
     if (revoked.count !== 1) throw new Error("Refresh token revoked");
     return issueAuthSession({
       ...context,
+      assurance,
       predecessor: { id: session.id, depth: session.rotationDepth },
       userAgent: args.userAgent ?? null,
       ipAddress: args.ipAddress ?? null,
@@ -420,20 +452,41 @@ export async function refreshUserSession(args: {
   return { ...next, user: access };
 }
 
+export async function completeMfaSession(token:string){
+  if(!identitySecurityEnabled())throw Error('Identity security disabled');
+  const hint=await identityHint(token);
+  const context=await resolveStoredContext(hint.user_id,hint.selected_membership);
+  if(!context)throw Error('MFA membership no longer eligible');
+  const result=await prisma.$transaction(async tx=>{
+    const credential=await lockCredentialUser(tx,hint.user_id);
+    const assurance=await claimMfa(tx,token,hint.user_id,hint.selected_membership,credential.password);
+    const fresh=await resolveStoredContext(hint.user_id,hint.selected_membership,tx);
+    if(!sameSelectedContext(fresh,context))throw Error('MFA membership changed');
+    const access=await loadAccessSnapshot({...context,requireFresh:true},tx);
+    if(!access)throw Error('MFA membership changed');
+    const accepted=await issueAuthSession({...context,assurance},tx);
+    const issued=jwt.decode(accepted.token) as {sid:string};
+    await tx.$executeRaw`UPDATE identity_security.session SET business_session_id=${issued.sid}::uuid WHERE digest=${hashToken(token)}`;
+    return {...accepted,user:access};
+  },refreshLineageTransactionOptions);
+  clearIdentityAccessCacheForUser(hint.user_id);
+  return result;
+}
+
 export async function revokeRefreshSession(refreshToken: string) {
   const token = String(refreshToken || "").trim();
-  if (!token) return;
+  if (!token) return false;
   let decoded: RefreshTokenPayload;
   try {
     decoded = jwt.verify(token, getRefreshTokenSecret()) as RefreshTokenPayload;
   } catch {
-    return;
+    return false;
   }
   const ids = [decoded?.sid, decoded?.id, decoded?.tenantId, decoded?.tenantMembershipId,
     decoded?.companyMembershipId, decoded?.companyId];
   if (decoded?.tokenType !== "refresh" || ids.some(value => typeof value !== "string" ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))) return;
-  await prisma.$transaction(tx => revokeRecordedSuccessors(tx, decoded, hashToken(token)), refreshLineageTransactionOptions);
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))) return false;
+  return prisma.$transaction(tx => revokeRecordedSuccessors(tx, decoded, hashToken(token)), refreshLineageTransactionOptions);
 }
 
 export async function changeUserPassword(args: {

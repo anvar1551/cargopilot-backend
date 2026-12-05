@@ -15,6 +15,17 @@ function permission(
 }
 
 export const SYSTEM_PERMISSIONS: SeedPermission[] = [
+  permission("drivers.location.view","driverLocations","read","Explicit accepted exact-driver location supplement; does not authorize work or usage reports"),
+  ...["read","pack","close","inspect","asset.manage"].map(action=>permission(`warehouse.container.${action}`,"warehouseContainers",action,"Explicit accepted warehouse handling supplement; never transfers custody or releases incident holds")),
+  ...["read","edit","publish"].map(action=>permission(`warehouseConnection.${action}`,"warehouseConnections",action,"Explicit scoped internal warehouse connection configuration")),
+  permission("deliveryZone.read","deliveryZones","read","Read company delivery coverage and authorized serving warehouses"),
+  permission("deliveryZone.edit","deliveryZones","edit","Edit draft coverage within explicit warehouse scopes"),
+  permission("deliveryZone.publish","deliveryZones","publish","Publish or retire an exact reviewed coverage revision"),
+  ...["view","plan","publish","progress"].map(action=>permission(`linehaul.trip.${action}`,"linehaulTrips",action,"Accepted scoped internal trip supplement")),
+  permission("linehaul.vehicle.manage","linehaulVehicles","manage","Maintain minimal internal vehicle references"),
+  permission('warehouse.incident.report','warehouseIncidents','create','Report scoped parcel damage and evidence'),
+  permission('warehouse.incident.followUp','warehouseIncidents','assign','Own and reassign scoped warehouse incident follow-ups'),
+  permission('warehouse.incident.review','warehouseIncidents','approve','Review exact scoped parcel damage evidence; never releases dispatch'),
   permission("cash.custody.read", "cash", "read", "Read accepted restricted cash custody"),
   permission("cash.collect", "cash", "collect", "Collect accepted assigned cash obligation"),
   permission("cash.handoff", "cash", "handoff", "Offer and accept restricted cash transfer"),

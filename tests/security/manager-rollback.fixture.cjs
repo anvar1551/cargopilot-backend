@@ -1,0 +1,9 @@
+/* Separate compiled candidate: new manager entrypoints disabled, dependency admission retained. */
+const fs=require('node:fs/promises'),assert=require('node:assert/strict');
+(async()=>{const c=JSON.parse(await fs.readFile(process.argv[2],'utf8')),u=new URL(c.env.DATABASE_URL);if(u.hostname!=='127.0.0.1'||!/^\/cp_control_[a-f0-9]{12}$/.test(u.pathname))throw Error('Disposable context required');
+ Object.assign(process.env,c.env,{CARGOPILOT_MANAGER_DELEGATION_ENABLED:'false',CARGOPILOT_CONTROL_ENABLED:'false',CARGOPILOT_IDENTITY_DELIVERY_MODE:'disabled'});delete process.env.PRISMA_ACCELERATE_URL;
+ const root=process.env.CP_MANAGER_ROLLBACK_ROOT||'../../candidate-build/src',prisma=require(root+'/config/prismaClient').default,Fastify=require('fastify'),{fastifyAuth}=require(root+'/modules/identity-access/transport/fastify-auth'),{loginUser}=require(root+'/modules/identity-access/application/auth.service');
+ const app=Fastify({logger:false});app.get('/probe',{preHandler:fastifyAuth()},async()=>({ok:true}));
+ try{assert.equal((await app.inject({url:'/probe',headers:{authorization:'Bearer '+c.blocked.token}})).statusCode,401);assert.equal((await app.inject({url:'/probe',headers:{authorization:'Bearer '+c.independent.token}})).statusCode,200);await assert.rejects(()=>loginUser({email:c.person.email,password:c.person.password,allowMfa:true}),/Delegated access/);console.log('PASS compiled rollback: disabled manager/control UI does not bypass live dependency; unrelated user admitted.');}
+ finally{await app.close();await prisma.$disconnect();}
+})().catch(e=>{console.error('Manager rollback fixture unconfirmed:',e.name,String(e.message).split('\n')[0]);if(e.actual){const cause=e.actual.meta?.driverAdapterError?.cause;console.error('Safe cause:',e.actual.name,e.actual.code??'',cause?.originalCode??'',String(cause?.originalMessage??'').replace(/"[^"]*"/g,'<identifier>').replace(/'[^']*'/g,'<value>'));}process.exitCode=1;});

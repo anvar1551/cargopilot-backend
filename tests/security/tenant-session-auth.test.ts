@@ -102,9 +102,10 @@ describe("JWT dependency logout HTTP contract", () => {
         tokenHash: createHash("sha256").update(raw).digest("hex") });
       return origin;
     });
-    database.$queryRaw.mockImplementation(async (sql: any) => sql.text.includes("pg_advisory") ? [] : [
+    let leafRevoked = false;
+    database.$queryRaw.mockImplementation(async (sql: any) => sql.text.includes("FOR KEY SHARE") ? [{ id: sql.values[0] }] : sql.text.includes("pg_advisory") ? [] : [
       sql.values[0] === origin.id ? origin : { ...origin, id: next, rotationDepth: 1,
-        revokedAt: null, replacementDepth: null, replacedBySessionId: null },
+        revokedAt: leafRevoked ? new Date() : null, replacementDepth: null, replacedBySessionId: null },
     ]);
     const app = Fastify();
     try {
@@ -117,6 +118,7 @@ describe("JWT dependency logout HTTP contract", () => {
       expect(database.credentialSecurityEvent.create).toHaveBeenCalledTimes(1);
       expect(database.credentialSecurityEvent.create.mock.calls[0][0].data.action).toBe("LOGOUT_ACCEPTED");
       database.userRefreshSession.updateMany.mockResolvedValue({ count: 0 });
+      leafRevoked = true;
       expect((await app.inject({ method: "POST", url: "/api/auth/logout", payload: { refreshToken: raw } })).json()).toEqual({ ok: true });
       expect(database.credentialSecurityEvent.create).toHaveBeenCalledTimes(1);
       expect(database.userRefreshSession.create).not.toHaveBeenCalled();
@@ -166,6 +168,18 @@ describe("tenant-bound authentication sessions (mocked database evidence)", () =
   });
   afterAll(() => { process.env = originalEnv; });
 
+  it.each([["12h", 900], ["1m", 60], [undefined, 900]])(
+    "new access JWT lifetime is bounded with configured %s",
+    async (configured, seconds) => {
+      if (configured) process.env.ACCESS_TOKEN_TTL = configured;
+      else delete process.env.ACCESS_TOKEN_TTL;
+      database.companyMembership.findMany.mockResolvedValue([membership()]);
+      database.companyMembership.findFirst.mockResolvedValue(membership());
+      const result = await loginUser({ email: "user@example.test", password: "correct-password" });
+      const claims = jwt.verify(result.token, secret) as jwt.JwtPayload;
+      expect(claims.exp! - claims.iat!).toBe(seconds);
+    },
+  );
   it("allows deterministic compatibility login only when one membership is eligible", async () => {
     database.companyMembership.findMany.mockResolvedValue([membership()]);
     database.companyMembership.findFirst.mockResolvedValue(membership());

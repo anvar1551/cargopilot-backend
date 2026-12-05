@@ -1,0 +1,62 @@
+const {test}=require('node:test'),assert=require('node:assert/strict'),{randomUUID}=require('node:crypto'),{Pool}=require('pg');
+require('ts-node/register/transpile-only');
+const {PostgresMailStore,consumeTrustedSqsFeedback}=require('../src/modules/identity-access/application/security-mail/store');
+const {runFeedbackBatch}=require('../src/modules/identity-access/application/security-mail/feedback-batch');
+const {BackupService}=require('../src/modules/identity-access/application/security/backup');
+const config={region:'eu-central-1',accountId:'111111111111',sender:'security@example.invalid',topicArn:'arn:aws:sns:eu-central-1:111111111111:cargopilot-security-feedback'};
+const pool=new Pool({connectionString:process.env.MAIL_TEST_DATABASE_URL,max:6}),app=new Pool({connectionString:process.env.MAIL_TEST_APP_URL,max:6}),worker=new Pool({connectionString:process.env.MAIL_TEST_FEEDBACK_URL,max:4});
+test('disposable PostgreSQL: reservations, feedback, suppression, privilege and outbox concurrency',async t=>{
+ t.after(async()=>Promise.all([pool.end(),app.end(),worker.end()]));
+ assert.match(process.env.MAIL_TEST_DATABASE_URL??'',/\/cp_mail_prerequisites$/);
+ const store=new PostgresMailStore(app);
+ const a=randomUUID(),to='receiver@example.invalid';const reservations=await Promise.all(Array.from({length:6},()=>store.reserve(a,to)));assert.equal(reservations.filter(r=>r==='reserved').length,1);
+ await store.accept(a,'ses-test-1');assert.equal(await store.reserve(a,to),'accepted');await assert.rejects(store.reserve(a,'other@example.invalid'));
+ function message(type,id=randomUUID(),overrides={}){const e={notificationType:type,mail:{source:config.sender,sendingAccountId:config.accountId,messageId:'ses-test-1',destination:[to]},...overrides};
+  if(type==='Bounce')e.bounce={bounceType:'Permanent',bouncedRecipients:[{emailAddress:to}]};if(type==='Complaint')e.complaint={complainedRecipients:[{emailAddress:to}]};if(type==='Delivery')e.delivery={recipients:[to]};
+  return JSON.stringify({Type:'Notification',MessageId:id,TopicArn:config.topicArn,Message:JSON.stringify(e)});}
+ const duplicate=message('Bounce');const r=await Promise.all([consumeTrustedSqsFeedback(worker,duplicate,config),consumeTrustedSqsFeedback(worker,duplicate,config)]);assert.ok(r.includes('hard-bounce'));
+ assert.equal((await pool.query('SELECT count(*)::int n FROM security_mail.feedback')).rows[0].n,1);
+ assert.equal(await consumeTrustedSqsFeedback(worker,message('Complaint'),config),'complaint');
+ assert.equal(await consumeTrustedSqsFeedback(worker,message('Delivery'),config),'delivery');
+ assert.equal((await pool.query('SELECT reason FROM security_mail.suppression WHERE recipient=$1',[to])).rows[0].reason,'complaint');
+ assert.equal(await store.reserve(randomUUID(),to),'suppressed');
+ const before=(await pool.query('SELECT count(*)::int n FROM security_mail.feedback')).rows[0].n;
+ for(const body of ['{}','x'.repeat(262145),duplicate.replace(config.topicArn,'arn:aws:sns:eu-central-1:222222222222:wrong'),message('Bounce',randomUUID(),{mail:{source:'other@example.invalid',sendingAccountId:config.accountId,messageId:'ses-test-1',destination:[to]}}),message('Delivery',randomUUID(),{mail:{source:config.sender,sendingAccountId:config.accountId,messageId:'unknown',destination:[to]}})])await assert.rejects(consumeTrustedSqsFeedback(worker,body,config));
+ assert.equal((await pool.query('SELECT count(*)::int n FROM security_mail.feedback')).rows[0].n,before);
+ const queue={arn:'arn:aws:sqs:eu-central-1:111111111111:cargopilot-security-feedback',receive:async o=>{assert.deepEqual(o,{maxMessages:5,waitSeconds:20,visibilitySeconds:60});return[{receipt:'a',body:duplicate},{receipt:'b',body:'{}'}];},acknowledge:async id=>{assert.equal(id,'a');}};
+ assert.deepEqual(await runFeedbackBatch(queue,worker,config),{received:2,processed:1,unconfirmed:1});
+ await assert.rejects(runFeedbackBatch({...queue,arn:'wrong'},worker,config));await assert.rejects(runFeedbackBatch({...queue,receive:async()=>Array(6).fill({})},worker,config));
+ for(const q of ['DELETE FROM security_mail.feedback','UPDATE security_mail.feedback SET kind=kind','CREATE TABLE security_mail.bad(id int)','UPDATE security_mail.suppression SET reason=reason'])await assert.rejects(app.query(q));
+ await assert.rejects(worker.query('UPDATE security_mail.attempt SET ses_id=ses_id'));await assert.rejects(worker.query('DELETE FROM security_mail.feedback'));
+ // Real identity outbox with synthetic rows, no identity/account mutation and no SMTP socket.
+ let sends=0;const delivery=async()=>{sends++;throw Error('simulated response lost');};
+ const fixture={pool,config:{deliverNotification:delivery},tx:async fn=>{const c=await pool.connect();try{await c.query('BEGIN');const v=await fn(c);await c.query('COMMIT');return v;}catch(e){await c.query('ROLLBACK');throw e;}finally{c.release();}}};
+ await pool.query(`INSERT INTO identity_security.notification(id,recipient,kind,reference_id) VALUES($1,'outbox@example.invalid','factor.changed',$2)`,[randomUUID(),randomUUID()]);
+ await BackupService.prototype.deliverNotifications.call(fixture);await BackupService.prototype.deliverNotifications.call(fixture);assert.equal(sends,1);
+ assert.equal((await pool.query('SELECT attempts FROM identity_security.notification')).rows[0].attempts,5);
+ await pool.query(`INSERT INTO identity_security.notification(id,recipient,kind,reference_id,state,lease_until) VALUES($1,'crashed@example.invalid','factor.changed',$2,'sending',clock_timestamp()-interval '1 minute')`,[randomUUID(),randomUUID()]);
+ await BackupService.prototype.deliverNotifications.call(fixture);assert.equal(sends,1);
+ const {PrismaClient}=require('@prisma/client'),{PrismaPg}=require('@prisma/adapter-pg');
+ const prisma=new PrismaClient({adapter:new PrismaPg({connectionString:process.env.MAIL_TEST_DATABASE_URL})});t.after(()=>prisma.$disconnect());
+ process.env.DATABASE_URL=process.env.MAIL_TEST_DATABASE_URL;
+
+ const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),{databaseBinding}=require('../src/modules/identity-access/application/security-mail/readiness');
+ const readiness=fs.mkdtempSync(path.join(os.tmpdir(),'cp-pg-ready-')),contextId=randomUUID(),binding=databaseBinding(process.env.DATABASE_URL),healthFile=path.join(readiness,'health.json'),readyFile=path.join(readiness,'readiness.json');
+ fs.writeFileSync(healthFile,JSON.stringify({state:'HEALTHY',contextId,databaseBinding:binding,pid:process.pid,updatedAt:new Date().toISOString()}),{mode:0o600});fs.writeFileSync(readyFile,JSON.stringify({healthFile,contextId,databaseBinding:binding}),{mode:0o600});process.env.SECURITY_MAIL_READINESS_CONFIG=readyFile;t.after(()=>{delete process.env.SECURITY_MAIL_READINESS_CONFIG;delete process.env.SECURITY_MAIL_ACCEPTANCE_CONFIG;fs.rmSync(readiness,{recursive:true});});
+ const {processSecurityMail}=require('../src/modules/identity-access/application/password-recovery/service');
+ const uid=randomUUID(),outbox=randomUUID();await pool.query(`INSERT INTO public."User"(id,email,password) VALUES($1,'password-fixture@example.invalid','fixture-only')`,[uid]);
+ await pool.query(`INSERT INTO public."UserSecurityEmail"("userId",email,"verifiedAt") VALUES($1,'password-fixture@example.invalid',clock_timestamp())`,[uid]);
+ await pool.query(`INSERT INTO public."SecurityMailOutbox"(id,"userId",email,purpose,"deliveryMode","credentialStamp") VALUES($1,$2,'password-fixture@example.invalid','password-changed','smtp',$3)`,[outbox,uid,'0'.repeat(64)]);
+ const recovery={mode:'smtp',appUrl:'https://localhost/',smtp:{host:'fixture',port:587,user:'fixture',pass:'fixture',from:'security@example.invalid'}};
+ let passwordSends=0;const lost=async(_config,m)=>{passwordSends++;assert.equal(m.id,outbox);throw Error('fixture ambiguous');};
+ await processSecurityMail(prisma,recovery,lost);await processSecurityMail(prisma,recovery,lost);assert.equal(passwordSends,1);
+ assert.equal((await pool.query('SELECT state FROM public."SecurityMailOutbox" WHERE id=$1',[outbox])).rows[0].state,'failed');
+ await pool.query(`INSERT INTO public."SecurityMailOutbox"(id,"userId",email,purpose,"deliveryMode","credentialStamp",state,"leaseUntil") VALUES($1,$2,'password-fixture@example.invalid','password-changed','smtp',$3,'sending',clock_timestamp()-interval '1 minute')`,[randomUUID(),uid,'0'.repeat(64)]);
+ await processSecurityMail(prisma,recovery,lost);assert.equal(passwordSends,1);
+
+ const budget=path.join(readiness,'budget.json'),recipient='budget@example.invalid';fs.writeFileSync(budget,JSON.stringify({contextId,databaseBinding:binding,recipient,maximumAttempts:8}),{mode:0o600});process.env.SECURITY_MAIL_ACCEPTANCE_CONFIG=budget;
+ const baseline=(await pool.query('SELECT count(*)::int n FROM security_mail.attempt')).rows[0].n;
+ const outcomes=await Promise.allSettled(Array.from({length:20},()=>new PostgresMailStore(app).reserve(randomUUID(),recipient)));
+ assert.equal(outcomes.filter(r=>r.status==='fulfilled'&&r.value==='reserved').length,8-baseline);assert.equal((await pool.query('SELECT count(*)::int n FROM security_mail.attempt')).rows[0].n,8);
+ await assert.rejects(store.reserve(randomUUID(),'wrong@example.invalid'),/recipient denied/);await assert.rejects(store.reserve(randomUUID(),recipient),/budget exhausted/);assert.equal((await pool.query('SELECT count(*)::int n FROM security_mail.attempt')).rows[0].n,8);
+});
