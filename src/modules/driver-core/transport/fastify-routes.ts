@@ -18,6 +18,7 @@ function liveMapActorFromRequest(request: any) {
 }
 
 function sendLiveMapActionError(reply: any, err: any, fallbackMessage: string) {
+  if(err?.code==='DRIVER_SHIFT_UPGRADE_REQUIRED') return reply.code(409).send({error:'Update the driver app to use Start shift / End shift',code:err.code});
   if (err instanceof ZodError) {
     return reply.code(400).send({
       error: "Invalid payload",

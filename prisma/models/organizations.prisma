@@ -21,11 +21,15 @@ enum DriverType {
 }
 
 model Organization {
+ roadExecutions RoadRouteExecution[] @relation("RoadExecutionCompany")
   handling_HandlingAsset_0 HandlingAsset[] @relation("WH_HandlingAsset_0")
   handling_PackedLoad_0 PackedLoad[] @relation("WH_PackedLoad_0")
   handling_HandlingDelegationCeiling_0 HandlingDelegationCeiling[] @relation("WH_HandlingDelegationCeiling_0")
+  location_LocationDelegationCeiling_0 LocationDelegationCeiling[] @relation("LM_LocationDelegationCeiling_0")
   handling_HandlingAccessAction_0 HandlingAccessAction[] @relation("WH_HandlingAccessAction_0")
+  location_LocationAccessAction_0 LocationAccessAction[] @relation("LM_LocationAccessAction_0")
   handling_HandlingAccessGrant_0 HandlingAccessGrant[] @relation("WH_HandlingAccessGrant_0")
+  location_LocationAccessGrant_0 LocationAccessGrant[] @relation("LM_LocationAccessGrant_0")
   DeliveryCoverageCatalog              DeliveryCoverageCatalog?
 lhAccessActions LinehaulAccessAction[] @relation("LH_AccessActionCompany")
 lhAccessGrants LinehaulAccessGrant[] @relation("LH_AccessGrantCompany")

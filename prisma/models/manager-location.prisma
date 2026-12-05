@@ -1,0 +1,63 @@
+model LocationDelegationCeiling {
+  intent Json
+  operatorId String
+  keyFingerprint String @db.Char(64)
+  delegationRole String
+  baseAuthorizationVersion Int
+  enabled Boolean @default(true)
+  id String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  membershipId String @db.Uuid
+  revision Int
+  profiles String[]
+  driverMembershipIds String[] @db.Uuid
+  permitFingerprint String @db.Char(64)
+  acceptedAt DateTime? @db.Timestamptz(6)
+  relation0 Organization @relation("LM_LocationDelegationCeiling_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation1 CompanyMembership @relation("LM_LocationDelegationCeiling_1", fields:[membershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  @@id([id])
+  @@unique([tenantId,companyId,membershipId,revision])
+  @@unique([id,tenantId,companyId])
+}
+
+model LocationAccessAction {
+  id String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  actorMembershipId String @db.Uuid
+  targetMembershipId String @db.Uuid
+  proposalId String? @db.Uuid
+  action String
+  profile String
+  driverMembershipIds String[] @db.Uuid
+  expectedVersion Int
+  intentHash String @db.Char(64)
+  result Json
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 Organization @relation("LM_LocationAccessAction_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation1 CompanyMembership @relation("LM_LocationAccessAction_1", fields:[actorMembershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 CompanyMembership @relation("LM_LocationAccessAction_2", fields:[targetMembershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  location_LocationAccessGrant_2 LocationAccessGrant[] @relation("LM_LocationAccessGrant_2")
+  @@id([id])
+  @@unique([id,tenantId,companyId,targetMembershipId])
+}
+
+model LocationAccessGrant {
+  id String @db.Uuid
+  tenantId String @db.Uuid
+  companyId String @db.Uuid
+  membershipId String @db.Uuid
+  acceptedActionId String @db.Uuid
+  profile String
+  driverMembershipIds String[] @db.Uuid
+  authorityVersion Int
+  revokedAt DateTime? @db.Timestamptz(6)
+  createdAt DateTime @db.Timestamptz(6) @default(dbgenerated("clock_timestamp()"))
+  relation0 Organization @relation("LM_LocationAccessGrant_0", fields:[tenantId,companyId], references:[tenantId,id], onDelete:NoAction, onUpdate:NoAction)
+  relation1 CompanyMembership @relation("LM_LocationAccessGrant_1", fields:[membershipId,tenantId,companyId], references:[id,tenantId,companyId], onDelete:NoAction, onUpdate:NoAction)
+  relation2 LocationAccessAction @relation("LM_LocationAccessGrant_2", fields:[acceptedActionId,tenantId,companyId,membershipId], references:[id,tenantId,companyId,targetMembershipId], onDelete:NoAction, onUpdate:NoAction)
+  @@id([id])
+  @@unique([acceptedActionId])
+}

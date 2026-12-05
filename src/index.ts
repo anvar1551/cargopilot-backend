@@ -27,6 +27,7 @@ import ordersFastifyRoutes from "./modules/orders-core/transport/fastify-routes"
 import pricingFastifyRoutes from "./modules/pricing-core/transport/fastify-routes";
 import supportFastifyRoutes from "./modules/support-core/transport/fastify-routes";
 import liveMapFastifyRoutes from "./modules/live-map-core/transport/fastify-routes";
+import liveMapFoundationRoutes from "./modules/live-map-core/transport/foundation-routes";
 import identityAccessFastifyRoutes from "./modules/identity-access/transport/fastify-routes";
 import driverFastifyRoutes from "./modules/driver-core/transport/fastify-routes";
 import customersFastifyRoutes from "./modules/customers-core/transport/fastify-routes";
@@ -139,6 +140,7 @@ async function start() {
   await fastify.register(pricingFastifyRoutes, { prefix: "/api/pricing" });
   await fastify.register(supportFastifyRoutes, { prefix: "/api/support" });
   await fastify.register(liveMapFastifyRoutes, { prefix: "/api/live-map" });
+  await fastify.register(liveMapFoundationRoutes, { prefix: "/api/live-map" });
   await fastify.register(identityAccessFastifyRoutes, { prefix: "/api/auth" });
   await fastify.register(driverFastifyRoutes, { prefix: "/api/drivers" });
   await fastify.register(customersFastifyRoutes, { prefix: "/api/customers" });

@@ -1,0 +1,21 @@
+// Additive, proposed installation only. No coordinates or per-sample publication.
+model LocationControlOutbox {
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ membershipId String @db.Uuid
+ operationId String @db.Uuid
+ shiftId String @db.Uuid
+ kind String
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+ nextAttemptAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+ claimToken String? @db.Uuid
+ leaseUntil DateTime? @db.Timestamptz
+ attempts Int @default(0)
+ deliveredAt DateTime? @db.Timestamptz
+ lastErrorCode String?
+ operation DriverTrackingOperation @relation(fields:[tenantId,companyId,membershipId,operationId],references:[tenantId,companyId,membershipId,id],onDelete:Restrict,onUpdate:NoAction)
+ shift DriverTrackingShift @relation(fields:[shiftId,tenantId,companyId,membershipId],references:[id,tenantId,companyId,membershipId],onDelete:Restrict,onUpdate:NoAction)
+ @@id([tenantId,companyId,membershipId,operationId])
+ @@index([tenantId,companyId,membershipId,createdAt],map:"LocationControlOutbox_owner")
+ // Partial pending index and lifecycle/immutability checks are SQL-owned.
+}

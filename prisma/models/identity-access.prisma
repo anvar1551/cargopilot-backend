@@ -72,6 +72,9 @@ model RolePermission {
 }
 
 model CompanyMembership {
+ trackingShifts DriverTrackingShift[] @relation("TrackingMembership")
+ trackingShiftBridges DriverTrackingShift[] @relation("TrackingBridge")
+ mapUsageActions MapUsageAction[] @relation("MapUsageMembership")
  individualHandlingChecks HandlingPreparedMemberCheck[] @relation("WH_MemberCheckActor")
   handling_HandlingInspectionReview_1 HandlingInspectionReview[] @relation("WH_Inspection_HandlingInspectionReview_1")
   handling_HandlingInspection_0 HandlingInspection[] @relation("WH_Inspection_HandlingInspection_0")
@@ -85,9 +88,13 @@ model CompanyMembership {
   handling_PackedLoadRevision_1 PackedLoadRevision[] @relation("WH_PackedLoadRevision_1")
   handling_HandlingEvent_2 HandlingEvent[] @relation("WH_HandlingEvent_2")
   handling_HandlingDelegationCeiling_1 HandlingDelegationCeiling[] @relation("WH_HandlingDelegationCeiling_1")
+  location_LocationDelegationCeiling_1 LocationDelegationCeiling[] @relation("LM_LocationDelegationCeiling_1")
   handling_HandlingAccessAction_1 HandlingAccessAction[] @relation("WH_HandlingAccessAction_1")
+  location_LocationAccessAction_1 LocationAccessAction[] @relation("LM_LocationAccessAction_1")
   handling_HandlingAccessAction_2 HandlingAccessAction[] @relation("WH_HandlingAccessAction_2")
+  location_LocationAccessAction_2 LocationAccessAction[] @relation("LM_LocationAccessAction_2")
   handling_HandlingAccessGrant_1 HandlingAccessGrant[] @relation("WH_HandlingAccessGrant_1")
+  location_LocationAccessGrant_1 LocationAccessGrant[] @relation("LM_LocationAccessGrant_1")
   DeliveryCoverageEvent                                                                   DeliveryCoverageEvent[]
   DeliveryCoverageOperation                                                               DeliveryCoverageOperation[]
   DeliveryCoverageReview                                                                  DeliveryCoverageReview[]
@@ -305,6 +312,7 @@ model MembershipScope {
 }
 
 model User {
+ trackingShifts DriverTrackingShift[] @relation("TrackingUser")
   driverInvitationAcceptances CompanyDriverAction[]
   invitationAcceptances CompanyDelegationAction[]
   onboardingReceipts TenantOnboardingReceipt[]

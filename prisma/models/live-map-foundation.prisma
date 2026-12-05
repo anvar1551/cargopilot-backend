@@ -1,0 +1,101 @@
+// SQL additionally owns partial uniqueness and append-only/lifecycle triggers.
+model DriverTrackingShift {
+ controlPublications LocationControlOutbox[]
+ membership CompanyMembership @relation("TrackingMembership",fields:[membershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:Restrict,onUpdate:Restrict)
+ bridge CompanyMembership @relation("TrackingBridge",fields:[membershipId,tenantMembershipId,userId,tenantId],references:[id,tenantMembershipId,userId,tenantId],onDelete:Restrict,onUpdate:Restrict)
+ user User @relation("TrackingUser",fields:[userId],references:[id],onDelete:Restrict,onUpdate:Restrict)
+ operations DriverTrackingOperation[]
+ states DriverTrackingState[]
+
+ id String @id @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ membershipId String @db.Uuid
+ tenantMembershipId String @db.Uuid
+ userId String @db.Uuid
+ deviceId String @db.Uuid
+ startedAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+ endedAt DateTime? @db.Timestamptz
+ consentVersion String
+ @@unique([id,tenantId,companyId,membershipId])
+}
+model DriverTrackingOperation {
+ controlPublications LocationControlOutbox[]
+ shift DriverTrackingShift @relation(fields:[shiftId,tenantId,companyId,membershipId],references:[id,tenantId,companyId,membershipId],onDelete:Restrict,onUpdate:Restrict)
+
+ id String @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ membershipId String @db.Uuid
+ shiftId String @db.Uuid
+ kind String
+ bodyHash String @db.Char(64)
+ result Json
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+ @@id([tenantId,companyId,membershipId,id])
+}
+model DriverTrackingState {
+ shift DriverTrackingShift @relation(fields:[shiftId,tenantId,companyId,membershipId],references:[id,tenantId,companyId,membershipId],onDelete:Restrict,onUpdate:Restrict)
+
+ shiftId String @id @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ membershipId String @db.Uuid
+ heartbeatAt DateTime? @db.Timestamptz
+ sampleId String? @db.Uuid
+ sequence BigInt @default(0)
+ observedAt DateTime? @db.Timestamptz
+ receivedAt DateTime? @db.Timestamptz
+ lat Float?
+ lng Float?
+ accuracyM Float?
+}
+model MapUsageAction {
+ membership CompanyMembership @relation("MapUsageMembership",fields:[membershipId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:Restrict,onUpdate:Restrict)
+ evidence MapUsageEvidence[]
+ executions RoadRouteExecution[]
+
+ id String @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ membershipId String @db.Uuid
+ kind String
+ bodyHash String @db.Char(64)
+ basisHash String? @db.Char(64)
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+ @@id([tenantId,companyId,membershipId,id])
+ @@index([tenantId,companyId,createdAt,kind],map:"MapUsageAction_month")
+}
+model RoadRouteExecution {
+ action MapUsageAction @relation(fields:[tenantId,companyId,membershipId,actionId],references:[tenantId,companyId,membershipId,id],onDelete:Restrict,onUpdate:Restrict)
+ company Organization @relation("RoadExecutionCompany",fields:[tenantId,companyId],references:[tenantId,id],onDelete:Restrict,onUpdate:Restrict)
+ evidence MapUsageEvidence[]
+
+ id String @id @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ basisHash String @db.Char(64)
+ actionId String @db.Uuid
+ membershipId String @db.Uuid
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+ finishedAt DateTime? @db.Timestamptz
+ @@unique([id,tenantId,companyId])
+}
+model MapUsageEvidence {
+ action MapUsageAction @relation(fields:[tenantId,companyId,membershipId,actionId],references:[tenantId,companyId,membershipId,id],onDelete:Restrict,onUpdate:Restrict)
+ execution RoadRouteExecution? @relation(fields:[executionId,tenantId,companyId],references:[id,tenantId,companyId],onDelete:Restrict,onUpdate:Restrict)
+
+ id String @id @db.Uuid
+ tenantId String @db.Uuid
+ companyId String @db.Uuid
+ membershipId String @db.Uuid
+ actionId String @db.Uuid
+ executionId String? @db.Uuid
+ attemptId String? @db.Uuid
+ kind String
+ provider String @default("mapbox")
+ service String @default("directions")
+ createdAt DateTime @default(dbgenerated("clock_timestamp()")) @db.Timestamptz
+ @@unique([tenantId,companyId,membershipId,actionId,kind,attemptId])
+ @@index([tenantId,companyId,createdAt,kind],map:"MapUsageEvidence_month")
+}

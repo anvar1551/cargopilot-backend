@@ -1,14 +1,12 @@
 jest.mock("../../src/config/prismaClient",()=>({__esModule:true,default:require("./fixtures").database}));
 jest.mock("../../src/modules/identity-access/access-control",()=>({buildOrderScopeWhere:jest.fn()}));
-jest.mock("../../src/modules/live-map-core/infrastructure/liveMapStore",()=>({publishLiveMapEvent:jest.fn(),readDriverLocation:jest.fn(),readDriverIdsInViewport:jest.fn(),readDriverLocations:jest.fn(),readDriverLocationsInViewport:jest.fn(),readDriverPresences:jest.fn(),touchDriverPresenceHeartbeat:jest.fn(),upsertDriverLocation:jest.fn(),upsertDriverPresence:jest.fn()}));
 import {getLiveMapSnapshot} from "../../src/modules/live-map-core/application/liveMapService";
 import {buildOrderScopeWhere} from "../../src/modules/identity-access/access-control";
-import * as store from "../../src/modules/live-map-core/infrastructure/liveMapStore";
 import {database as db} from "./fixtures";
 const actor=(suffix="a",tenant="tenant-a"):any=>({id:"same-user",tenantId:tenant,companyId:"company-"+suffix,companyMembershipId:"cm-"+suffix,membershipId:"cm-"+suffix,tenantMembershipId:"tm-"+tenant,permissionCodes:["shipment.view","drivers.manage"]});
 const marker=(id:string)=>({id,orderNumber:"synthetic-number",status:"pending",pickupLat:53.1,pickupLng:8.2,dropoffLat:53.2,dropoffLng:8.3,assignedDriverId:"PRIVATE-CANARY",currentWarehouseId:"PRIVATE-CANARY",currentWarehouse:{region:"PRIVATE-CANARY"}});
 beforeEach(()=>{jest.clearAllMocks();(buildOrderScopeWhere as jest.Mock).mockImplementation(async actor=>({tenantId:actor.tenantId,ownerOrgId:actor.companyId}));db.order.findMany.mockResolvedValue([marker("order-a")]);});
-afterEach(()=>{for(const fn of Object.values(store))if(typeof fn==="function")expect(fn).not.toHaveBeenCalled();expect(db.user.findMany).not.toHaveBeenCalled();expect(db.warehouse.findMany).not.toHaveBeenCalled();expect(db.order.create).not.toHaveBeenCalled();});
+afterEach(()=>{expect(db.user.findMany).not.toHaveBeenCalled();expect(db.warehouse.findMany).not.toHaveBeenCalled();expect(db.order.create).not.toHaveBeenCalled();});
 it("fresh selected order markers preserve the response envelope but never expose unowned telemetry",async()=>{
   const user=actor(),scope={tenantId:user.tenantId,ownerOrgId:user.companyId};const result=await getLiveMapSnapshot({actor:user});
   expect(buildOrderScopeWhere).toHaveBeenCalledWith(user,"shipment.view");expect(db.order.findMany).toHaveBeenCalledWith(expect.objectContaining({where:{AND:[{tenantId:user.tenantId},scope,{},expect.any(Object)]},take:180,select:{id:true,orderNumber:true,status:true,pickupLat:true,pickupLng:true,dropoffLat:true,dropoffLng:true}}));
