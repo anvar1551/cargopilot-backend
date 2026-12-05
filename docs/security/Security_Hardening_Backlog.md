@@ -1,4 +1,8 @@
-# Current driver reliability correction (2026-10-11)
+# Current native pickup/handoff verification (2026-12-01)
+
+Current source/isolated evidence supersedes the older “next” labels below: legitimate accepted-driver Socket.IO fixture repaired; native prefixed HTTPS transport and authenticated reconnect GET resync fixed; inactive local proxy upgrade/proof-body candidate tested.22 distinct HTTP/PostgreSQL cases,4 real socket groups,74 native cases,2 TLS/proxy checks; types/lint/build/export pass. No normal activation or physical pickup certification. Next is the prepared bounded Android acceptance with a persistent disposable API/local proof sink, then existing warehouse visual/scan/print acceptance. Production privileged hardware/witness gates are separate and unchanged. See [verification](../Native_Pickup_Handoff_Verification_2026-12-01.md), [physical procedure](../Native_Pickup_Physical_Acceptance_2026-12-01.md) and [consolidated backlog](../Existing_Backlog_Reconciliation_2026-12-01.md). Newer native cash/parcel/history/linehaul source exists; do not infer absence from October reports or claim it fully device-verified.
+
+# Historical driver reliability correction (2026-10-11)
 
 Initial pickup has context-bound immutable receipts and explicit unchanged native retries. Legacy receipt-less pickup records remain quarantined. Local terminal history is verified into context/operation archives before pruning; no lifetime 100-action ceiling and no pruning of unresolved work.
 

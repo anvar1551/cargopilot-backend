@@ -1,4 +1,8 @@
-# Current driver reliability correction (2026-10-11)
+# Current native pickup/handoff verification (2026-12-01)
+
+Source and isolated integration are verified:22 distinct real HTTP/PostgreSQL workflow cases,4 real multiprocess socket groups,74 native controller/proof/refresh cases and2 local TLS/proxy checks. Current accepted-driver notification fixture, prefixed native realtime routing and reconnect GET resync are corrected without changing authorization or domain transitions. Types/lint/builds/export pass. Normal services/configuration remain unchanged and stopped; physical camera/storage/restart/network acceptance is pending. The next existing work is its persistent disposable phone lab and bounded acceptance, not unrelated features or optional governance. [Results and precise evidence limits](../Native_Pickup_Handoff_Verification_2026-12-01.md); [procedure](../Native_Pickup_Physical_Acceptance_2026-12-01.md); [consolidated backlog](../Existing_Backlog_Reconciliation_2026-12-01.md).
+
+# Historical driver reliability correction (2026-10-11)
 
 Initial pickup has context-bound immutable receipts and explicit unchanged native retries. Legacy receipt-less pickup records remain quarantined. Local terminal history is verified into context/operation archives before pruning; no lifetime 100-action ceiling and no pruning of unresolved work.
 
