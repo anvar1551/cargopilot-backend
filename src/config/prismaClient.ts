@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
+import { withFreshnessCapture } from '../modules/freshness-core/capture';
 
 function normalizeEnvUrl(raw: string | undefined) {
   if (!raw) return undefined;
@@ -35,4 +36,4 @@ if (accelerateUrl) {
 
 const prisma = new PrismaClient(clientOptions as any);
 
-export default prisma;
+export default withFreshnessCapture(prisma);
