@@ -1,3 +1,4 @@
+import type { FinanceSourceEvent } from "@prisma/client";
 import type { JournalLineInput } from "../domain/ledger";
 import type { ChartTemplateAccount } from "../domain/chart-template";
 import type { PostingRuleLineInput } from "../domain/posting-rules";
@@ -99,6 +100,11 @@ export type CreatePostingRuleVersionCommand = CreatePostingRuleCommand & {
   ruleId: string;
 };
 
+export type IngestFinanceSourceEventResult = {
+  event: FinanceSourceEvent;
+  idempotent: boolean;
+};
+
 export type IngestFinanceSourceEventCommand = {
   event: CanonicalFinanceSourceEvent;
   payloadHash: string;
@@ -130,7 +136,7 @@ export interface FinanceRepositoryPort {
     status: "active" | "inactive",
     actor: AppUser,
   ): Promise<unknown>;
-  ingestSourceEvent(command: IngestFinanceSourceEventCommand): Promise<unknown>;
+  ingestSourceEvent(command: IngestFinanceSourceEventCommand): Promise<IngestFinanceSourceEventResult>;
   processSourceEvent(sourceEventRecordId: string): Promise<unknown>;
   listSourceEvents(
     actor: AppUser,

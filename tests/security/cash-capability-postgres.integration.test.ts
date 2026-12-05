@@ -70,7 +70,17 @@ beforeAll(async () => {
     mockDb = new PrismaClient({ adapter: new PrismaPg({ connectionString: url, max: 4,
             connectionTimeoutMillis: 3000, idleTimeoutMillis: 1000,
             options: "-c statement_timeout=10000 -c lock_timeout=5000 -c idle_in_transaction_session_timeout=15000" }) });
-    await mockDb.permission.createMany({ data: SYSTEM_PERMISSIONS, skipDuplicates: true });
+    // Restore the catalog metadata omitted by a schema-only dump. Authority still comes from the signed fixtures below.
+    await mockDb.permission.createMany({
+        data: [...SYSTEM_PERMISSIONS,
+            { key: "warehouse.create", resource: "warehouses", action: "create",
+                description: "Owner-authorized controlled tenant warehouse provisioning" },
+            { key: "membership.proposeFinancial", resource: "memberships", action: "propose",
+                description: "Accepted company financial grant proposer" },
+            { key: "membership.approveFinancial", resource: "memberships", action: "approve",
+                description: "Independent accepted company financial grant checker" }],
+        skipDuplicates: true,
+    });
     process.env.CARGOPILOT_ONBOARDING_REGISTRY_PATH = registryPath;
     process.env.AWS_S3_BUCKET="synthetic-cash-no-network";
     process.env.JWT_SECRET = randomUUID();
@@ -155,7 +165,19 @@ it("independent capability acceptance preserves driver role, zero scopes and oth
 });
 it("checker cannot be proposer or recipient; no self-targeting or ordinary operational grant authority",async()=>{
  const g=await cashGroup(),p=await proposeCashCapabilityGrant(mockDb,actor(g.maker),proposal(g,g.driver));const v={operationId:randomUUID(),proposalId:p.proposalId,fingerprint:p.fingerprint,reason:"Synthetic acceptance"};
- await unchanged(()=>acceptCashCapabilityGrant(mockDb,actor(g.maker),v));await unchanged(()=>acceptCashCapabilityGrant(mockDb,actor(g.driver),v));await unchanged(()=>proposeCashCapabilityGrant(mockDb,actor(g.maker),proposal(g,g.maker,"cash-settlement-checker.v1")));await unchanged(()=>proposeCashCapabilityGrant(mockDb,g.actor,proposal(g,g.driver)));
+ const before = await graphDigest();
+ for (const denied of [g.maker, g.driver]) {
+  await expect(acceptCashCapabilityGrant(mockDb, actor(denied), v))
+   .rejects.toMatchObject({ code: "CASH_CAPABILITY_INDEPENDENT_CHECKER_REQUIRED" });
+  expect(await graphDigest()).toBe(before);
+ }
+ await unchanged(() => proposeCashCapabilityGrant(mockDb, actor(g.maker), proposal(g,g.maker,"cash-settlement-checker.v1")));
+ await unchanged(() => proposeCashCapabilityGrant(mockDb, g.actor, proposal(g,g.driver)));
+ const result = await acceptCashCapabilityGrant(mockDb, actor(g.checker), v);
+ expect(result).toMatchObject({ acceptanceId: v.operationId, companyMembershipId: g.driver.companyMembershipId });
+ const acceptedGraph = await graphDigest();
+ expect(await acceptCashCapabilityGrant(mockDb, actor(g.checker), v)).toEqual(result);
+ expect(await graphDigest()).toBe(acceptedGraph);
 });
 it("foreign resources and removed/replacement ceilings deny without session, role or audit changes",async()=>{
  const g=await cashGroup(),foreign=await cashGroup();await unchanged(()=>proposeCashCapabilityGrant(mockDb,actor(g.maker),proposal(g,g.driver,"local-driver-cash.v1",{warehouseIds:[foreign.warehouse.id]})));
@@ -186,6 +208,7 @@ import {createOrderForActor} from "../../src/modules/orders-core/write/create-or
 import {bindOrderBillTo,bindServicePaymentInstruction,acceptOrderPrice,approveOrderPrice} from "../../src/modules/pricing-core/repo/order-price";
 import {assignDriversBulk,updateDriverOrderStatus} from "../../src/modules/orders-core/operations/order-status";
 import {executeWarehouseCustody,readWarehouseCustody} from "../../src/modules/orders-core/operations/warehouse-custody";
+import { ingestDurableFinanceEnvelope } from "../../src/modules/finance-core/infrastructure/finance-queue-ingestion";
 import {executeRestrictedCash,readRestrictedCash} from "../../src/modules/orders-core/cash/restricted-cash.service";
 async function financeAuthority(g:any,m:any,kind:string){
  writeFileSync(registryPath,JSON.stringify({...registry,profileRevision:"financial-delegation.v1"}));
@@ -222,7 +245,24 @@ const cashIntent=(g:any,extra:any={})=>({orderId:g.orderId,operationId:randomUUI
 async function physical(g:any,who:any,action:string,extra:any={}){const s=await readWarehouseCustody(actor(who),g.orderId);return executeWarehouseCustody(actor(who),g.orderId,{operationId:randomUUID(),action,expectedEventId:s.custody?.id??null,expectedUpdatedAt:s.updatedAt,parcelIds:s.parcelIds,...extra});}
 async function warehouseOffer(g:any){await updateDriverOrderStatus({operationId: require("node:crypto").randomUUID(), actor:actor(g.driver),orderId:g.orderId,status:"pickup_in_progress"});await updateDriverOrderStatus({operationId: require("node:crypto").randomUUID(), actor:actor(g.driver),orderId:g.orderId,status:"picked_up"});const s=await readWarehouseCustody(actor(g.driver),g.orderId);await physical(g,g.driver,"pickup-offer",{pickupTrackingId:s.pickupTrackingId,destinationWarehouseId:g.warehouse.id});}
 it("restricted collection, retained holder after parcel intake, explicit transfer and independent warehouse settlement; matching retries",async()=>{
- const g=await pricedJourney(),intent=cashIntent(g),rows=await Promise.all([executeRestrictedCash(actor(g.driver),"collect",intent),executeRestrictedCash(actor(g.driver),"collect",intent)]);expect(rows[0]).toEqual(rows[1]);expect(rows[0]).toMatchObject({amount:"100",state:"held",holderMembershipId:g.driver.companyMembershipId});
+ const g = await pricedJourney();
+ const obligation = await mockDb.orderServiceCashObligation.findFirstOrThrow({
+  where: { orderId: g.orderId, priceApprovalId: g.price.id, legalEntityId: g.entity.id },
+ });
+ expect(obligation).toMatchObject({ currency: "UZS", instructionId: g.instruction.id });
+ const intent = cashIntent(g, { obligationId: obligation.priceApprovalId });
+ const rows = await Promise.all([executeRestrictedCash(actor(g.driver), "collect", intent),
+  executeRestrictedCash(actor(g.driver), "collect", intent)]);
+ expect(rows[0]).toEqual(rows[1]);
+ expect(rows[0]).toMatchObject({ amount: "100", state: "held", holderMembershipId: g.driver.companyMembershipId });
+ const heldEventId = rows[0].expectedEventId;
+ expect(await mockDb.analyticsDomainEventOutbox.findUnique({ where: { eventId: `cash-operation:${heldEventId}` } }))
+  .toMatchObject({ capability: "cash_event" });
+ const financeEventId = `finance:cash:${heldEventId}`;
+ expect(await mockDb.analyticsDomainEventOutbox.findUnique({ where: { eventId: financeEventId } })).toBeNull();
+ await expect(ingestDurableFinanceEnvelope({ id: financeEventId, type: "finance_source_event" }))
+  .rejects.toMatchObject({ code: "FINANCE_CASH_AUTHORITY_REJECTED" });
+ expect(await mockDb.financeSourceEvent.count({ where: { sourceEventId: `cash:${heldEventId}` } })).toBe(0);
  await unchanged(()=>executeRestrictedCash(actor(g.driver),"collect",{...intent,note:"Changed"}));await unchanged(()=>executeRestrictedCash(actor(g.driver),"settle",cashIntent(g,{expectedEventId:rows[0].expectedEventId})));
  await warehouseOffer(g);await physical(g,g.staff,"intake",{warehouseId:g.warehouse.id});expect((await mockDb.order.findUniqueOrThrow({where:{id:g.orderId}})).assignedDriverId).toBeNull();
  const offerIntent=cashIntent(g,{expectedEventId:rows[0].expectedEventId,recipientMembershipId:g.staff.companyMembershipId,recipientWarehouseId:g.warehouse.id}),offer=await executeRestrictedCash(actor(g.driver),"offer",offerIntent);
@@ -239,10 +279,10 @@ it("restricted collection, retained holder after parcel intake, explicit transfe
  const invoice=await issueAcceptedOrderInvoice(g.maker,invoiceIntent);expect(invoice.amount.toFixed(4)).toBe("100.0000");expect(invoice.status).toBe("issued");expect(await issueAcceptedOrderInvoice(g.maker,invoiceIntent)).toEqual(invoice);
  expect((await createOrderForActor({user:g.maker,body:g.body})).payload.order.id).toBe(g.orderId);
  expect(await bindServicePaymentInstruction(g.maker,g.instructionIntent)).toEqual(g.instruction);expect((await acceptOrderPrice(g.maker,g.priceIntent)).id).toBe(g.price.id);
- const obligation=(await pool.query('SELECT * FROM "OrderServiceCashObligation" WHERE "orderId"=$1',[g.orderId])).rows;expect(obligation).toHaveLength(1);expect(obligation[0]).toMatchObject({priceApprovalId:g.price.id,amount:"100.0000",currency:"UZS",instructionId:g.instruction.id});
+ const storedObligations=(await pool.query('SELECT * FROM "OrderServiceCashObligation" WHERE "orderId"=$1',[g.orderId])).rows;expect(storedObligations).toHaveLength(1);expect(storedObligations[0]).toMatchObject({priceApprovalId:g.price.id,amount:"100.0000",currency:"UZS",instructionId:g.instruction.id});
  expect((await mockDb.invoice.findUniqueOrThrow({where:{orderId:g.orderId}})).billingPriceApprovalId).toBe(g.price.id);expect(await mockDb.financeSourceEvent.count()).toBe(0);
 
-});
+}, 30_000);
 it("warehouse-to-accepted-last-mile local driver requires offer and acceptance; no automatic parcel cash transfer",async()=>{
  const g=await pricedJourney(),collected=await executeRestrictedCash(actor(g.driver),"collect",cashIntent(g));await warehouseOffer(g);await physical(g,g.staff,"intake",{warehouseId:g.warehouse.id});
  const offered=await executeRestrictedCash(actor(g.driver),"offer",cashIntent(g,{expectedEventId:collected.expectedEventId,recipientMembershipId:g.staff.companyMembershipId,recipientWarehouseId:g.warehouse.id}));

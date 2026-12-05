@@ -1,11 +1,13 @@
 jest.mock("../../src/config/prismaClient", () => ({ __esModule: true, default: new Proxy({}, { get: (_target, name) => (mockPrisma as any)[name] }) }));
+import assert from "node:assert/strict";
 import { Pool } from "pg";
 import { PrismaClient, Prisma } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { randomUUID } from "crypto";
 import { createTenantDemoFixture, TENANT_DEMO_IDS as ids } from "../../src/modules/tenancy/demo-fixtures";
 import { persistTenantDemoFixture } from "../tenancy/postgres-fixture.persistence";
-import { collectOrderCash, handoffOrderCash, settleOrderCash } from "../../src/modules/orders-core/cash/custody.service";
+import { enqueueCargoPilotDomainEventsTx } from "../../src/modules/analytics-core/infrastructure/analyticsOutbox";
+import { processFinancePostingBatchOnce } from "../../src/modules/finance-core/infrastructure/finance-posting.processor";
 import { ingestAcceptedCashOutbox } from "../../src/modules/finance-core/infrastructure/cash-finance-authority";
 import { ingestDurableFinanceEnvelope } from "../../src/modules/finance-core/infrastructure/finance-queue-ingestion";
 import { claimAnalyticsOutboxBatch, prepareAnalyticsDispatch, completeAnalyticsDispatch } from "../../src/modules/analytics-core/infrastructure/analyticsOutboxPublisher";
@@ -19,15 +21,9 @@ if (target.hostname !== "127.0.0.1" || target.username !== "cp_worker_it" || tar
 const pool = new Pool({ connectionString: url, max: 2, connectionTimeoutMillis: 3000, idleTimeoutMillis: 1000, options: "-c statement_timeout=5000" });
 let mockPrisma: PrismaClient, orderId: string;
 let legalEntityId: string, ruleId: string, accountIds: string[];
-let accepted: any, eventId: string, sourceEventId: string, outboxId: string;
-const maker: any = { id: ids.users.maker, tenantId: ids.tenants.transAsia, tenantMembershipId: ids.tenantMemberships.makerTransAsia,
-  companyId: ids.organizations.transAsiaUz, companyMembershipId: ids.companyMemberships.makerTransAsiaUz, membershipId: ids.companyMemberships.makerTransAsiaUz };
-const checker: any = { ...maker, id: ids.users.checker, tenantMembershipId: ids.tenantMemberships.checkerTransAsia,
-  companyMembershipId: ids.companyMemberships.checkerTransAsiaUz, membershipId: ids.companyMemberships.checkerTransAsiaUz };
-const collect = (operationId = "collect-operation") => ({ actor: maker, orderId, kind: "cod" as const, operationId });
-const currentId = (result: any) => result.cashCollections[0].events[0].id;
-const handoff = (expectedEventId: string, operationId = "handoff-operation") => ({ ...collect(operationId), expectedEventId, toHolderType: "warehouse" as const, toWarehouseId: ids.warehouses.transAsiaUz });
-const settle = (expectedEventId: string, operationId = "settle-operation") => ({ ...collect(operationId), actor: checker, expectedEventId });
+let eventId: string, sourceEventId: string, outboxId: string;
+const maker = { id: ids.users.maker, tenantId: ids.tenants.transAsia, companyId: ids.organizations.transAsiaUz,
+  membershipId: ids.companyMemberships.makerTransAsiaUz };
 beforeAll(async () => {
   const identity = await pool.query('SELECT "runId" FROM "_CPDisposableRun"');
   if (identity.rows.length !== 1 || identity.rows[0].runId !== runId) throw new Error("Disposable storage ownership mismatch");
@@ -35,19 +31,6 @@ beforeAll(async () => {
   try { await client.query("BEGIN"); await persistTenantDemoFixture(client, createTenantDemoFixture()); await client.query("COMMIT"); }
   finally { client.release(); }
   mockPrisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: url, max: 8, connectionTimeoutMillis: 3000, options: "-c statement_timeout=5000" }) });
-  await mockPrisma.user.update({ where: { id: maker.id }, data: { driverType: "local" } });
-  await mockPrisma.user.update({ where: { id: checker.id }, data: { warehouseId: ids.warehouses.transAsiaUz } });
-  const role = await mockPrisma.role.create({ data: { companyId: maker.companyId, code: "synthetic_cash", name: "Synthetic cash role" } });
-  for (const key of ["shipment.update", "shipment.view", "finance.settleCash"]) {
-    const permission = await mockPrisma.permission.create({ data: { key, resource: "synthetic_cash", action: key } });
-    await mockPrisma.rolePermission.create({ data: { roleId: role.id, permissionId: permission.id } });
-  }
-  for (const actor of [maker, checker]) {
-    await mockPrisma.membershipRole.create({ data: { membershipId: actor.membershipId, roleId: role.id } });
-    for (const [scopeType, scopeRefId] of [["company", maker.companyId], ["warehouse", ids.warehouses.transAsiaUz], ["warehouse", ids.warehouses.transAsiaDe], ["warehouse", ids.warehouses.unrelated]] as const) {
-      await mockPrisma.membershipScope.create({ data: { membershipId: actor.membershipId, scopeType, scopeRefId } });
-    }
-  }
   const entity = await mockPrisma.financeLegalEntity.findUniqueOrThrow({ where: { companyId: maker.companyId } });
   legalEntityId = entity.id;
   await mockPrisma.financeFiscalPeriod.create({ data: { legalEntityId, fiscalYear: 2026, periodNumber: 1, name: "SYNTHETIC ONLY", startDate: new Date("2020-01-01"), endDate: new Date("2030-12-31") } });
@@ -70,8 +53,38 @@ beforeEach(async () => {
   await mockPrisma.financePostingRule.update({ where: { id: ruleId }, data: { status: "active" } });
   await mockPrisma.financeFiscalPeriod.updateMany({ where: { legalEntityId }, data: { status: "open" } });
   await mockPrisma.tenant.update({ where: { id: maker.tenantId }, data: { status: "active" } });
-  accepted = await collectOrderCash(collect(uniqueKey("collect")));
-  eventId = currentId(accepted); sourceEventId = `cash:${eventId}`; outboxId = `finance:${sourceEventId}`;
+  // The current restricted workflow emits held custody evidence. Seed a historical
+  // finance-source receipt separately to exercise the still-supported worker input.
+  await mockPrisma.$transaction(async tx => {
+    const collection = await tx.cashCollection.create({ data: {
+      orderId, kind: "cod", status: "held", expectedAmount: 100.25, collectedAmount: 100.25,
+      currency: "USD", currentHolderType: "driver", currentHolderUserId: maker.id,
+    } });
+    const event = await tx.cashCollectionEvent.create({ data: {
+      cashCollectionId: collection.id, eventType: "collected", amount: 100.25, actorId: maker.id,
+      fromHolderType: "none", toHolderType: "driver", toHolderId: maker.id,
+    } });
+    eventId = event.id;
+    sourceEventId = `cash:${eventId}`;
+    outboxId = `finance:${sourceEventId}`;
+    const occurredAt = event.createdAt.toISOString();
+    await tx.cashCustodyOperation.create({ data: {
+      tenantId: maker.tenantId, companyId: maker.companyId, orderId, collectionId: collection.id,
+      eventId, actorId: maker.id, companyMembershipId: maker.membershipId, operationKey: uniqueKey("collect"),
+      action: "collect", fingerprint: "a".repeat(64), amount: "100.25", currency: "USD", resultJson: { eventId },
+    } });
+    await enqueueCargoPilotDomainEventsTx(tx, [{
+      id: outboxId, type: "finance_source_event", tenantScope: `company:${maker.companyId}`, entityId: orderId, occurredAt,
+      payload: {
+        schemaVersion: 1, tenantId: maker.tenantId, companyId: maker.companyId, sourceEventId,
+        sourceType: "cash_custody", eventType: "cash.collected", sourceId: collection.id, actorUserId: maker.id,
+        occurredAt, documentDate: occurredAt, postingDate: occurredAt, fxRateAsOf: occurredAt, currency: "USD", fxRate: "2",
+        amounts: { cod_amount: "100.25" }, dimensions: { orderId },
+        attributes: { cashKind: "cod", fromHolderType: "none", toHolderType: "driver" },
+        metadata: { cashCollectionId: collection.id, cashCollectionEventId: eventId, baseCurrency: "UZS" },
+      },
+    }]);
+  });
 });
 afterAll(async () => { await mockPrisma?.$disconnect(); await pool.end(); });
 function uniqueKey(label: string) { return `${label}:${orderId}`; }
@@ -83,9 +96,29 @@ async function ledgerSnapshot() {
   return { documents, journals, outboxes };
 }
 async function source() { return (await ingestAcceptedCashOutbox(outboxId)).event; }
-it("forged queue values cannot approve accounting; accepted source remains exact and new posting denies",async()=>{const result:any=await ingestDurableFinanceEnvelope({id:outboxId,type:"finance_source_event",payload:{approved:true,amounts:{cod_amount:"999999"}}}as any);expect(result.event.payloadJson.amounts.cod_amount).toBe("100.2500");const before=await ledgerSnapshot();const posted:any=await prismaFinanceRepository.processSourceEvent(result.event.id);expect(posted.exception).toBe(true);expect((await mockPrisma.financeSourceEvent.findUniqueOrThrow({where:{id:result.event.id}})).lastErrorCode).toBe("FINANCE_POSTING_RULE_APPROVAL_REQUIRED");expect(await ledgerSnapshot()).toEqual(before);});
+it("worker uses the saved cash receipt and refuses automatic posting", async () => {
+  const before = await ledgerSnapshot();
+  const envelope = {
+    id: outboxId, type: "finance_source_event", payload: { approved: true, amounts: { cod_amount: "999999" } },
+  };
+  const result = await ingestDurableFinanceEnvelope(envelope);
+  assert(result, "Expected the accepted finance event");
+  expect(result.event.payloadJson).toMatchObject({ amounts: { cod_amount: "100.2500" } });
+  expect(await processFinancePostingBatchOnce({ consumerId: "synthetic-cash-worker", batchSize: 1 }))
+    .toMatchObject({ claimed: 1, posted: 0, exceptions: 1, failed: 0 });
+  expect(await mockPrisma.financeSourceEvent.findUniqueOrThrow({ where: { id: result.event.id } }))
+    .toMatchObject({ status: "exception", lastErrorCode: "FINANCE_POSTING_RULE_APPROVAL_REQUIRED" });
+  expect(await ledgerSnapshot()).toEqual(before);
+});
 it("concurrent duplicate ingestion creates one source without resetting state", async () => {
-  const results = await Promise.all([source(), source(), source()]); expect(new Set(results.map(r => r.id)).size).toBe(1);
+  const envelope = { id: outboxId, type: "finance_source_event" };
+  const results = await Promise.all([1, 2, 3].map(async () => {
+    const result = await ingestDurableFinanceEnvelope(envelope);
+    assert(result, "Expected an accepted or duplicate finance event");
+    return result;
+  }));
+  expect(new Set(results.map(result => result.event.id)).size).toBe(1);
+  expect(results.filter(result => result.idempotent)).toHaveLength(2);
   expect(await mockPrisma.financeSourceEvent.count({ where: { sourceEventId } })).toBe(1);
 });
 it("concurrent unapproved posting produces no journal/document/outbox",async()=>{const row=await source(),before=await ledgerSnapshot();const results:any[]=await Promise.all([1,2,3].map(()=>prismaFinanceRepository.processSourceEvent(row.id)));expect(results.every(r=>r.exception)).toBe(true);expect(await ledgerSnapshot()).toEqual(before);expect((await mockPrisma.financeSourceEvent.findUniqueOrThrow({where:{id:row.id}})).status).toBe("exception");});
@@ -156,10 +189,12 @@ it("published cash reference reloads accepted exact source without queue monetar
   const claims=await claimAnalyticsOutboxBatch();expect(claims).toHaveLength(1);
   const envelope=await prepareAnalyticsDispatch(claims[0]);
   expect(envelope).toMatchObject({id:outboxId,type:"finance_source_event",tenantScope:`tenant:${maker.tenantId}:company:${maker.companyId}`,payload:{sourceEventId}});
-  expect(Object.keys(envelope!.payload)).toEqual(["sourceEventId"]);
+  assert(envelope, "Expected the published cash reference");
+  expect(Object.keys(envelope.payload)).toEqual(["sourceEventId"]);
   expect(await completeAnalyticsDispatch(claims[0])).toBe(true);
-  const result:any=await ingestDurableFinanceEnvelope(envelope!);
-  expect(result.event.payloadJson.amounts.cod_amount).toBe("100.2500");
+  const result = await ingestDurableFinanceEnvelope(envelope);
+  assert(result, "Expected the accepted finance event");
+  expect(result.event.payloadJson).toMatchObject({ amounts: { cod_amount: "100.2500" } });
   expect(result.event.companyId).toBe(maker.companyId);expect(result.event.legalEntityId).toBe(legalEntityId);
   expect(await ledgerSnapshot()).toEqual(before);
 });
