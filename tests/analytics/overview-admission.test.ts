@@ -1,0 +1,16 @@
+const db={ $executeRaw:jest.fn(), $queryRaw:jest.fn(), financeLegalEntity:{findFirst:jest.fn()} };
+jest.mock('../../src/config/prismaClient',()=>({__esModule:true,default:{}}));
+jest.mock('../../src/modules/analytics-core/application/analyticsScope',()=>({freshAnalyticsRead:async(build:any)=>({payload:await build(db)})}));
+jest.mock('../../src/modules/reporting-core/authority',()=>({reportingAuthority:jest.fn()}));
+jest.mock('../../src/modules/analytics-core/application/analyticsV2',()=>({getSlaPolicy:async()=>({staleHours:48,overdueGraceHours:0})}));
+jest.mock('../../src/modules/linehaul-core/access',()=>({requireTripActor:jest.fn()}));
+import {Prisma} from '@prisma/client';
+import {readOverview} from '../../src/modules/reporting-core/overview';
+import {reportingAuthority} from '../../src/modules/reporting-core/authority';
+import {requireTripActor} from '../../src/modules/linehaul-core/access';
+const actor:any={id:'11111111-1111-4111-8111-111111111111',tenantId:'11111111-1111-4111-8111-111111111112',companyId:'11111111-1111-4111-8111-111111111113',companyMembershipId:'11111111-1111-4111-8111-111111111114',scopes:[],permissionCodes:['shipment.view']};
+const totals={awaiting_assignment:0n,active_shipments:0n,needs_attention:0n,delivered_today:0n,returned:0n,unverified:0n,total:0n,items:[]};
+beforeEach(()=>{jest.clearAllMocks();(reportingAuthority as jest.Mock).mockResolvedValue({actor,sql:Prisma.sql`true`});db.financeLegalEntity.findFirst.mockResolvedValue({timezone:'UTC'});});
+it('negative probe uses persisted accepted/version basis and never grants authority',async()=>{db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([totals]);await readOverview(actor,{});expect(requireTripActor).not.toHaveBeenCalled();const sql=db.$queryRaw.mock.calls[0][0].join('?');expect(sql).toContain('"authorizationVersion"=g."authorityVersion"');expect(sql).toContain("a.action='accept'");});
+it('positive candidate always invokes the existing full validator',async()=>{db.$queryRaw.mockResolvedValueOnce([{id:actor.id}]).mockResolvedValueOnce([totals]);(requireTripActor as jest.Mock).mockResolvedValue({profile:'linehaul-planner.v1',warehouseIds:[]});await readOverview(actor,{});expect(requireTripActor).toHaveBeenCalledTimes(1);expect((requireTripActor as jest.Mock).mock.calls[0].slice(1)).toEqual([actor,'linehaul.trip.view']);});
+it('issuer-chain denial stays denied; infrastructure failure is not hidden as no access',async()=>{db.$queryRaw.mockResolvedValueOnce([{id:actor.id}]).mockResolvedValueOnce([totals]);(requireTripActor as jest.Mock).mockRejectedValueOnce(Object.assign(Error('denied'),{statusCode:403}));await expect(readOverview(actor,{})).resolves.toHaveProperty('counts');db.$queryRaw.mockResolvedValueOnce([{id:actor.id}]);(requireTripActor as jest.Mock).mockRejectedValueOnce(Error('unavailable'));await expect(readOverview(actor,{})).rejects.toThrow('unavailable');});

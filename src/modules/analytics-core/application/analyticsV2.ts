@@ -131,7 +131,7 @@ let cachedPolicy: {
   expiresAt: 0,
 };
 
-async function getSlaPolicy(db: Prisma.TransactionClient) {
+export async function getSlaPolicy(db: Prisma.TransactionClient) {
   const dbPolicyEnabled = analyticsConfig.slaPolicyDbEnabled;
   if (Date.now() < cachedPolicy.expiresAt) {
     return {

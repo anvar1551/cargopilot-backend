@@ -8,6 +8,9 @@ import {
 import { requireAnalyticsScope } from "../application/analyticsScope";
 import { fastifyAuth } from "../../../modules/identity-access/transport/fastify-auth";
 import { recordAnalyticsRequest } from "../../../modules/observability-core/application/opsMetrics";
+import { readOverview } from '../../reporting-core/overview';
+import { readWarehouses } from '../../reporting-core/warehouses';
+import { readPerformance } from '../../reporting-core/performance';
 function asStringArray(value: unknown): string[] {
   if (!value) return [];
   if (Array.isArray(value)) {
@@ -57,6 +60,40 @@ function failure(reply: any, error: any) {
 }
 
 const analyticsFastifyRoutes: FastifyPluginAsync = async (fastify) => {
+  for (const section of ['summary','throughput','list'] as const) {
+    fastify.get('/reporting-v1/performance/'+section,{preHandler:fastifyAuth({permission:'shipment.view'})},async(request,reply)=>{
+      reply.header('Cache-Control','no-store');
+      try { return await readPerformance(actor(request),request.query,section); }
+      catch(error:any) {
+        const status=error?.name==='ZodError'?400:[400,401,403].includes(error?.statusCode)?error.statusCode:503;
+        return reply.code(status).send({code:status===400?'REPORTING_INVALID_FILTERS':status===403?'REPORTING_FORBIDDEN':'REPORTING_UNAVAILABLE',
+          error:status===400?'Choose a valid 1–90 day reporting range, timezone and list filters':status===403?'Reporting access unavailable':'Reporting temporarily unavailable',
+          ...(status===400&&error?.timezoneRequired===true?{timezoneRequired:true}:{})});
+      }
+    });
+  }
+  for (const section of ['position', 'flow', 'stays', 'list'] as const) {
+    fastify.get('/reporting-v1/warehouses/' + section, { preHandler: fastifyAuth({ permission: 'shipment.view' }) }, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      try { return await readWarehouses(actor(request), request.query, section); }
+      catch (error: any) {
+        const status = error?.name === 'ZodError' ? 400 : [400, 401, 403].includes(error?.statusCode) ? error.statusCode : 503;
+        return reply.code(status).send({ code: status === 403 ? 'REPORTING_FORBIDDEN' : status === 400 ? 'REPORTING_INVALID_FILTERS' : 'REPORTING_UNAVAILABLE',
+          error: status === 403 ? 'Warehouse reporting access unavailable' : status === 400 ? 'Choose valid warehouse reporting filters' : 'Warehouse reporting temporarily unavailable',
+          ...(status === 400 && error?.timezoneRequired ? { timezoneRequired: true } : {}) });
+      }
+    });
+  }
+  fastify.get('/operations-v1', { preHandler: fastifyAuth({permission:'shipment.view'}) }, async (request,reply) => {
+    reply.header('Cache-Control','no-store');
+    try { return await readOverview(actor(request), request.query); }
+    catch (error:any) {
+      const status = error?.name==='ZodError' ? 400 : [400,401,403].includes(error?.statusCode)?error.statusCode:503;
+      return reply.code(status).send({ code: status===400?'REPORTING_INPUT_REQUIRED':status===403?'REPORTING_FORBIDDEN':'REPORTING_UNAVAILABLE',
+        error:status===400?'Select a valid reporting timezone and filters':status===403?'Reporting access unavailable':'Reporting temporarily unavailable',
+        ...(status===400&&error?.timezoneRequired===true?{timezoneRequired:true}:{}) });
+    }
+  });
   fastify.get(
     "/summary",
     { preHandler: fastifyAuth({ permission: "shipment.view" }) },
