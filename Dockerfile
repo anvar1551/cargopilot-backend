@@ -26,6 +26,8 @@ COPY --chown=appuser:nodejs --from=build /app/prisma.config.ts ./prisma.config.t
 COPY --chown=appuser:nodejs --from=build /app/prisma ./prisma
 COPY --chown=appuser:nodejs --from=build /app/node_modules ./node_modules
 COPY --chown=appuser:nodejs --from=build /app/dist ./dist
+# Explicit owner-run allowlist phase; never grants privileges during application startup.
+COPY --chown=appuser:nodejs scripts/runtime-privileges.cjs ./scripts/runtime-privileges.cjs
 COPY --chown=appuser:nodejs docker-entrypoint.sh ./docker-entrypoint.sh
 RUN sed -i 's/\r$//' ./docker-entrypoint.sh && chmod +x ./docker-entrypoint.sh
 

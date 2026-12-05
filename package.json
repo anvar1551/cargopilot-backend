@@ -4,6 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "catalog:warehouse-incidents": "ts-node --transpile-only src/scripts/register-incident-permissions.ts",
+    "runtime:privileges": "node scripts/runtime-privileges.cjs",
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
     "dev:stack": "node scripts/dev/run-dev-stack.js",
     "dev:stack:fake": "node scripts/dev/run-dev-stack.js --fake-carrier",

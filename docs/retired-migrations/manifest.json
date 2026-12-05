@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "migrations": [
+    {
+      "name": "20261025160000_controlled_credential_recovery",
+      "sha256": "21f2d3f7aeb58d4ff369bab110ce2a5830515f2b71f981217b80fef20e45d1ad",
+      "reason": "Cancelled exceptional local batch password recovery; replaced by standard password recovery.",
+      "knownAppliedDatabases": ["cp_worker_58568c2a9a18", "cp_worker_08b2e48b8dbc"],
+      "preserveAppliedLedgerAndAudit": true
+    }
+  ]
+}

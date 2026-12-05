@@ -1,6 +1,8 @@
 // prisma.config.ts
 import "dotenv/config";
 import { defineConfig } from "prisma/config";
+// Fail closed if a cancelled migration is accidentally restored to deployment.
+require('./scripts/migration-retirement.cjs').assertRetiredMigrationsExcluded();
 
 export default defineConfig({
   // Prisma 7 loads the main schema plus bounded-context files under prisma/.
