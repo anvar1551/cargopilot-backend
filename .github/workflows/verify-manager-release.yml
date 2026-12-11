@@ -1,0 +1,53 @@
+name: Verify manager-admission release
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out backend candidate
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out prior manager-aware backend for rollback
+        uses: actions/checkout@v4
+        with:
+          ref: eead6ce54878ac30d6c03b7cc1d3a5745747a6d9
+          path: .release/rollback
+          persist-credentials: false
+
+      - name: Check out tested dashboard
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/cargopilot-frontend
+          ref: b51ac585034aef21f79eea836ece25206e2f6fd6
+          path: .release/dashboard
+          persist-credentials: false
+
+      - name: Verify source revisions
+        run: |
+          git merge-base --is-ancestor eead6ce54878ac30d6c03b7cc1d3a5745747a6d9 HEAD
+          test "$(git -C .release/rollback rev-parse HEAD)" = eead6ce54878ac30d6c03b7cc1d3a5745747a6d9
+          test "$(git -C .release/dashboard rev-parse HEAD)" = b51ac585034aef21f79eea836ece25206e2f6fd6
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install locked smoke-test dependencies
+        run: |
+          npm ci
+          npm ci --prefix .release/dashboard
+
+      - name: Verify clean database, API startup, sign-in and rollback
+        run: bash scripts/release/verify-manager-release.sh .release/dashboard .release/rollback

@@ -1,0 +1,2 @@
+docs/retired-migrations/**/migration.sql text eol=lf
+db/proposals/20261201-manager-delegation/*.sql text eol=lf
