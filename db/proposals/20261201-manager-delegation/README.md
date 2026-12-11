@@ -15,6 +15,23 @@ Runtime delta:
 
 `manager_admits` is authoritative independently of feature flags. A session-write trigger rejects dependent issuance/refresh when the accepted chain is not live. Application admission also fences HTTP and stream rechecks. Owner/manager security-generation or maintenance changes do not silently restore an appointment after recovery. Revocation removes its managed role and affected sessions; separately granted roles/history remain and can be used only after fresh permitted authentication.
 
+## Candidate admission prerequisite
+
+The fail-closed dashboard-session candidate requires the reviewed control
+schema and runtime grants before starting the API. Apply the documented
+identity, control, maintenance and manager proposals in order. Verify schema
+USAGE and EXECUTE on the four manager functions from the actual application
+connection. Verify that the application role cannot mutate appointments or
+execute the control-role revocation function.
+
+A missing or inaccessible admission function leaves the application unable to
+classify the membership. Password admission, session issuance (including MFA
+completion and refresh), and access to protected reads and streams must fail
+closed in that condition, including for otherwise ordinary memberships.
+Leaving the manager UI disabled does not remove this dependency. The database
+still decides which ordinary memberships and independent grants are eligible
+when the proof is available.
+
 ## Installation and rollback boundary
 
 No normal installation command is supplied or executed in this batch. Any later installation requires exact target/role/source/hash preflight, fresh private backup plus disposable restore/key rehearsal, current normal-service inventory, compatible API/dashboard candidates and separate activation approval. New manager control is deliberately supported only with the isolated delivery sink; a production delivery/activation review is still required. The two-device-bound/witness policy remains a real-operator/production gate, never an isolated-development prerequisite.

@@ -26,6 +26,9 @@ module.exports=({test,get})=>{
   const approved=await proofService.verify(s.token,prepared.ceremonyId,'security.manage.v1',response);return {approvalId:approved.approvalId,approvalContext:s.id};
  }
  async function invite(email,patch={}){const v={operationId:randomUUID(),email,profileRevision:'operational-warehouse.v1',warehouseIds:[warehouse],reason:'Synthetic bounded employee invitation',...patch};return {v,r:await db.createCompanyInvitation(prisma,business.user,{...v,...await step('invite',v)})};}
+ const headers=session=>({authorization:'Bearer '+session.token});
+ const warehousesPath='/api/auth/company-operational-delegation/warehouses';
+ const warehouseList=session=>app.inject({url:warehousesPath,headers:headers(session)});
  async function counts(){const r={};for(const table of ['company_control.manager_appointment','company_control.receipt','public."CompanyDelegationAction"','public."CompanyInvitation"','public."CompanyOperationalGrant"','public."MembershipRole"','public."MembershipScope"'])r[table]=(await g.admin.query('SELECT count(*)::int AS n FROM '+table)).rows[0].n;return r;}
  test('manager schema upgrade and exact least-privilege roles preserve prior data',async()=>{
   g=get();process.env.CARGOPILOT_MANAGER_DELEGATION_ENABLED='true';process.env.CARGOPILOT_CONTROL_DELIVERY='isolated-sink';
@@ -65,6 +68,10 @@ module.exports=({test,get})=>{
   const adminURL=JSON.parse(await fs.readFile(path.join(g.task,'fixture-context.private.json'),'utf8')).adminUrl;
   if(!(await g.admin.query("SELECT 1 FROM pg_roles WHERE rolname='cp_manager_app'")).rowCount)await g.admin.query('CREATE ROLE cp_manager_app LOGIN NOINHERIT');
   await g.admin.query('GRANT USAGE ON SCHEMA public TO cp_manager_app');
+  for(const name of ['WarehouseIncidentDelegationCeiling','DeliveryZoneDelegationCeiling','WarehouseConnectionDelegationCeiling']){
+   const exists=(await g.admin.query('SELECT to_regclass($1) IS NOT NULL AS installed',['public."'+name+'"'])).rows[0].installed;
+   if(exists)await g.admin.query('GRANT SELECT ON public."'+name+'" TO cp_manager_app');
+  }
   for(const table of ['User','Tenant','Organization','TenantMembership','CompanyMembership','Permission','Role','RolePermission','MembershipRole','MembershipScope','Warehouse','CompanyDelegationAuthority','CompanyInvitation','CompanyOperationalGrant','CompanyDelegationAction','UserRefreshSession','CompanyDriverEligibility','CredentialSecurityEvent'])await g.admin.query('GRANT SELECT ON public."'+table+'" TO cp_manager_app');
   for(const table of ['User','TenantMembership','CompanyMembership','Role','RolePermission','MembershipRole','MembershipScope','CompanyInvitation','CompanyOperationalGrant','CompanyDelegationAction','UserRefreshSession','CredentialSecurityEvent'])await g.admin.query('GRANT INSERT ON public."'+table+'" TO cp_manager_app');
   for(const table of ['CompanyMembership','Role','CompanyInvitation','CompanyOperationalGrant','UserRefreshSession'])await g.admin.query('GRANT UPDATE ON public."'+table+'" TO cp_manager_app');
@@ -102,16 +109,84 @@ module.exports=({test,get})=>{
  });
  test('HTTP admission and sensitive workflows deny manager escalation; discovery is bounded and truthful',async()=>{
   const Fastify=require('fastify'),authRoutes=require(g.compiled+'/modules/identity-access/transport/fastify-routes').default,{fastifyAuth}=require(g.compiled+'/modules/identity-access/transport/fastify-auth');
-  app=Fastify({logger:false});await app.register(authRoutes,{prefix:'/api/auth',startMailWorker:false,recoveryConfig:null});app.get('/probe',{preHandler:fastifyAuth()},async()=>({ok:true}));
+  const {createAbuseRateLimiter}=require(g.compiled+'/shared/http/abuseRateLimit');
+  app=Fastify({logger:false});await app.register(authRoutes,{prefix:'/api/auth',startMailWorker:false,recoveryConfig:null,
+   rateLimiter:createAbuseRateLimiter({environment:'test',localFallbackEnabled:true})});app.get('/probe',{preHandler:fastifyAuth()},async()=>({ok:true}));
   const probe=async token=>(await app.inject({url:'/probe',headers:token?{authorization:'Bearer '+token}:{}})).statusCode;assert.equal(await probe(business.token),200);assert.equal(await probe(employee.business.token),200);assert.equal(await probe(),401);
   for(const permission of ['membership.proposeFinancial','membership.approveCashCapability','drivers.location.view','linehaul.trip.publish']){const denied=Fastify({logger:false});denied.get('/sensitive',{preHandler:fastifyAuth({permission})},async()=>({ok:true}));assert.equal((await denied.inject({url:'/sensitive',headers:{authorization:'Bearer '+business.token}})).statusCode,403);await denied.close();}
   for(const endpoint of ['/api/auth/company-financial-grants/proposals','/api/auth/company-cash-capabilities/proposals','/api/auth/company-cash-capabilities/accept'])assert.equal((await app.inject({method:'POST',url:endpoint,headers:{authorization:'Bearer '+business.token},payload:{}})).statusCode,403);
   const people=require(g.compiled+'/modules/identity-access/application/people-access'),page=await people.listPeopleAccess(prisma,business.user,{q:employee.email,page:1,limit:1});assert.equal(page.items.length,1);assert.equal(page.profiles.every(p=>appointment.a.profiles.includes(p.revision)),true);
   assert.equal((await people.readPersonAccess(prisma,business.user,employee.member)).grants[0].canChange,true);
   const other=await g.person('independent-session'),tm=randomUUID(),cm=randomUUID();await g.admin.query('INSERT INTO public."TenantMembership"(id,"tenantId","userId") VALUES($1,$2,$3)',[tm,g.config.fixtureTenant,other.user]);await g.admin.query('INSERT INTO public."CompanyMembership"(id,"tenantId","tenantMembershipId","companyId","userId","updatedAt") VALUES($1,$2,$3,$4,$5,clock_timestamp())',[cm,g.config.fixtureTenant,tm,g.config.fixtureCompany,other.user]);
+  const role=randomUUID();
+  await g.admin.query(`INSERT INTO public."Role"(id,code,name,"companyId","updatedAt")
+    VALUES($1,'synthetic-other-delegator','Synthetic separate company delegator',$2,clock_timestamp())`,[role,g.config.fixtureCompany]);
+  await g.admin.query(`INSERT INTO public."RolePermission"("roleId","permissionId")
+    SELECT $1,id FROM public."Permission" WHERE key='membership.delegateOperational'`,[role]);
+  await g.admin.query('INSERT INTO public."MembershipRole"("membershipId","roleId") VALUES($1,$2)',[cm,role]);
+  await g.admin.query(`INSERT INTO public."MembershipScope"("membershipId","scopeType","scopeRefId","updatedAt")
+    VALUES($1,'company',$2,clock_timestamp())`,[cm,g.config.fixtureCompany]);
+  await g.admin.query(`INSERT INTO public."CompanyDelegationAuthority"
+    ("membershipId","userId","tenantId","companyId","tenantMembershipId","ceilingRevision","warehouseIds")
+    VALUES($1,$2,$3,$4,$5,'operational-delegation.v1',$6)`,[cm,other.user,g.config.fixtureTenant,g.config.fixtureCompany,tm,[otherWarehouse]]);
   otherBusiness=await businessLogin(other);assert.equal(await probe(otherBusiness.token),200);
-  streams=await require('./manager-stream.fixture.cjs')({app:Fastify({logger:false}),compiled:g.compiled,sessions:[business,employee.business,otherBusiness]});
+
+  for(const [session,allowed,forbiddenPerson] of [[business,warehouse,cm],[otherBusiness,otherWarehouse,employee.member]]){
+   const list=await warehouseList(session);
+   assert.equal(list.statusCode,200);
+   assert.deepEqual(list.json().items.map(item=>item.id),[allowed]);
+   const denied=await app.inject({url:'/api/auth/people-access/'+forbiddenPerson,headers:headers(session)});
+   assert.equal(denied.statusCode,404);
+  }
+  const own=await app.inject({url:'/api/auth/people-access/'+employee.member,headers:headers(business)});
+  assert.equal(own.statusCode,200);
   await assert.rejects(()=>people.readPersonAccess(prisma,business.user,cm));
+ });
+ test('missing or unavailable manager admission denies login, refresh and protected reads under the actual runtime role',async()=>{
+  const privileges=(await prisma.$queryRaw`
+    SELECT current_user AS role, has_schema_privilege('company_control','USAGE') AS usage,
+      has_function_privilege('company_control.manager_context(uuid)','EXECUTE') AS context,
+      has_function_privilege('company_control.manager_admits(uuid)','EXECUTE') AS admission,
+      has_function_privilege('company_control.manager_target(uuid,uuid)','EXECUTE') AS target,
+      has_function_privilege('company_control.lock_manager(uuid)','EXECUTE') AS lock,
+      has_function_privilege('company_control.revoke_manager(uuid,uuid,uuid)','EXECUTE') AS revoke
+  `)[0];
+  assert.deepEqual(privileges,{role:'cp_manager_app',usage:true,context:true,admission:true,target:true,lock:true,revoke:false});
+
+  const faults=[
+   ['ALTER FUNCTION company_control.manager_admits(uuid) RENAME TO manager_admits_unavailable',
+    'ALTER FUNCTION company_control.manager_admits_unavailable(uuid) RENAME TO manager_admits'],
+   ['REVOKE EXECUTE ON FUNCTION company_control.manager_admits(uuid) FROM cp_manager_app',
+    'GRANT EXECUTE ON FUNCTION company_control.manager_admits(uuid) TO cp_manager_app'],
+  ];
+  const login=()=>app.inject({method:'POST',url:'/api/auth/login',payload:{email:manager.email,password:manager.password}});
+  const refresh=()=>app.inject({method:'POST',url:'/api/auth/refresh',payload:{refreshToken:business.refreshToken}});
+  const admitted=await login();
+  assert.equal(admitted.statusCode,200,'Policy check must be reached through HTTP');
+  assert.equal(admitted.json().code,'MFA_REQUIRED');
+  const rotated=await refresh();
+  assert.equal(rotated.statusCode,200,'Refresh must work before injecting a database fault');
+  const next=rotated.json();
+  business={...business,token:next.token,refreshToken:next.refreshToken};
+
+  const sessions=async()=>(await g.admin.query('SELECT count(*)::int AS n FROM public."UserRefreshSession" WHERE "userId"=$1',[manager.user])).rows[0].n;
+  const before=await sessions();
+  for(const [breakProof,restoreProof] of faults){
+   await g.admin.query(breakProof);
+   try {
+    assert.equal((await warehouseList(business)).statusCode,401);
+    for(const result of [await login(),await refresh()]){
+     assert.equal(result.statusCode,500);
+     assert.match(result.json().error,/^(Authentication failed|Session refresh failed)$/);
+     assert.equal(Object.hasOwn(result.json(),'token'),false);
+     assert.equal(Object.hasOwn(result.json(),'refreshToken'),false);
+    }
+    assert.equal(await sessions(),before);
+   } finally {await g.admin.query(restoreProof);}
+   assert.equal((await warehouseList(business)).statusCode,200);
+  }
+  const Fastify=require('fastify');
+  streams=await require('./manager-stream.fixture.cjs')({app:Fastify({logger:false}),compiled:g.compiled,sessions:[business,employee.business,otherBusiness]});
  });
  test('owner revocation atomically cancels pending work, removes dependent access and invalidates sessions only in that chain',async()=>{
   const pending=await invite('pending-'+randomUUID()+'@example.invalid');const version=(await m.managerInventory(await ownerLogin().then(s=>s.token))).items.find(x=>x.id===appointment.r.appointmentId).version;
@@ -124,6 +199,8 @@ module.exports=({test,get})=>{
   assert.equal((await g.admin.query('SELECT state FROM public."CompanyInvitation" WHERE id=$1',[pending.r.invitationId])).rows[0].state,'cancelled');
   for(const s of [business,employee.business])assert.equal((await app.inject({url:'/probe',headers:{authorization:'Bearer '+s.token}})).statusCode,401);
   assert.equal((await app.inject({url:'/probe',headers:{authorization:'Bearer '+otherBusiness.token}})).statusCode,200);
+  assert.equal((await warehouseList(business)).statusCode,401);
+  assert.deepEqual((await warehouseList(otherBusiness)).json().items.map(item=>item.id),[otherWarehouse]);
   await streams.revoked();
   const auth=require(g.compiled+'/modules/identity-access/application/auth.service');await assert.rejects(()=>auth.refreshUserSession({refreshToken:business.refreshToken}));await assert.rejects(()=>auth.refreshUserSession({refreshToken:employee.business.refreshToken}));
   await assert.rejects(()=>businessLogin(manager));await assert.rejects(()=>businessLogin(employee));
@@ -174,7 +251,7 @@ module.exports=({test,get})=>{
   const refreshedOwner=await ownerLogin();assert.equal((await g.admin.query("SELECT (company_control.manager_context($1)->>'live')::boolean live",[authority.membershipId])).rows[0].live,false);
   const env={};for(const key of ['NODE_ENV','DATABASE_URL','DIRECT_URL','JWT_SECRET','REFRESH_TOKEN_SECRET','REDIS_ENABLED','CARGOPILOT_IDENTITY_SECURITY_ENABLED'])env[key]=process.env[key];
   const file=path.join(g.task,'manager-rollback.private.json');await fs.writeFile(file,JSON.stringify({env,blocked:business,independent:otherBusiness,person:manager}),{mode:0o600});
-  const child=require('node:child_process').spawnSync(process.execPath,[path.join(__dirname,'manager-rollback.fixture.cjs'),file],{encoding:'utf8',timeout:20000});assert.equal(child.status,0,'Compiled rollback must retain dependency admission');await fs.writeFile(path.join(g.task,'manager-rollback-proof.txt'),child.stdout,{mode:0o600});
+  const child=require('node:child_process').spawnSync(process.execPath,[path.join(__dirname,'manager-rollback.fixture.cjs'),file],{encoding:'utf8',timeout:20000});assert.equal(child.status,0,'Compiled rollback must retain dependency admission: '+String(child.stderr).split('\n')[0]);await fs.writeFile(path.join(g.task,'manager-rollback-proof.txt'),child.stdout,{mode:0o600});
   await command(refreshedOwner,{kind:'manager.revoke',operationId:randomUUID(),companyId:appointment.a.companyId,appointmentId:appointment.r.appointmentId,expectedVersion:2,reason:'Synthetic explicit cleanup after security change'});
  });
  require('node:test').after(async()=>{await streams?.close();await app?.close();await prisma?.$disconnect();});

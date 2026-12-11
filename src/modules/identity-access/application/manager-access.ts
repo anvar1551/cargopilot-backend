@@ -4,15 +4,15 @@ import {actionFingerprint,type SecurityAction} from './security/actions';
 type DB=Pick<Prisma.TransactionClient,'$queryRaw'|'$executeRaw'>;
 type Manager={managed:boolean;live?:boolean;id?:string;version?:number;profiles?:string[];warehouseIds?:string[]};
 const fail=(code:string):never=>{throw Object.assign(Error(code),{code,statusCode:403});};
-export async function managerSchema(db:DB){return (await db.$queryRaw<{present:boolean}[]>`SELECT to_regprocedure('company_control.manager_context(uuid)') IS NOT NULL AS present`)[0]?.present===true;}
 export async function managerAuthority(db:DB,membership:string):Promise<Manager|null>{
- if(!await managerSchema(db))return null;
  const row=(await db.$queryRaw<{value:Manager}[]>`SELECT company_control.manager_context(${membership}::uuid) AS value`)[0]?.value;
  if(!row||typeof row.managed!=='boolean')return fail('DELEGATION_MANAGER_STATE_UNAVAILABLE');
  if(!row.managed)return null;if(!row.live||!row.id||!row.version||!row.profiles||!row.warehouseIds)return fail('DELEGATION_MANAGER_AUTHORITY_REVOKED');return row;
 }
-export async function lockManagerOperation(db:DB,membership:string){if(await managerSchema(db))await db.$queryRaw`SELECT company_control.lock_manager(${membership}::uuid)::text`;}
-export async function managerAdmits(db:DB,membership:string){if(!await managerSchema(db))return true;
+export async function lockManagerOperation(db:DB,membership:string){await db.$queryRaw`SELECT company_control.lock_manager(${membership}::uuid)::text`;}
+// Ask the admission function directly. Missing SQL or EXECUTE permission is
+// an admission error; the application cannot classify a membership without it.
+export async function managerAdmits(db:DB,membership:string){
  return (await db.$queryRaw<{valid:boolean}[]>`SELECT company_control.manager_admits(${membership}::uuid) AS valid`)[0]?.valid===true;
 }
 export async function managerOwnsTarget(db:DB,manager:string,target:string){if(!await managerAuthority(db,manager))return true;

@@ -182,7 +182,7 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
     database.$executeRaw.mockResolvedValue(0);
     database.$queryRaw.mockImplementation(async (...args: Parameters<typeof readMockRawQuery>) => {
       const { text } = readMockRawQuery(...args);
-      if (text.includes("to_regprocedure('company_control.manager_context(uuid)')")) return [{ present: false }];
+      if (text.includes("company_control.manager_admits(")) return [{ valid: true }];
       if (text.includes('FROM "User"')) return [{ id: boundMembership.userId, password: hash }];
       if (text.includes("pg_advisory_xact_lock")) return [];
       throw new Error("Unexpected authentication query");

@@ -257,6 +257,7 @@ async function issueAuthSession(args: TenantSessionContext & {
   userAgent?: string | null;
   ipAddress?: string | null;
 }, tx: Prisma.TransactionClient | typeof prisma = prisma) {
+  if (!await managerAdmits(tx, args.companyMembershipId)) throw Error('Delegated access is unavailable');
   const { refreshToken, sessionId } = await createRefreshSession(args, tx);
   if(args.assurance)await persistAssurance(tx as Prisma.TransactionClient,sessionId,args.assurance);
   const token = signAccessToken({

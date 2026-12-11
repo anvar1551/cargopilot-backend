@@ -156,7 +156,6 @@ function resetDatabaseMocks(deniedManagerMembership?: string) {
   database.$executeRaw.mockReset().mockResolvedValue(0);
   database.$queryRaw.mockReset().mockImplementation(async (...args: Parameters<typeof readMockRawQuery>) => {
     const { text, values } = readMockRawQuery(...args);
-    if (text.includes("to_regprocedure('company_control.manager_context(uuid)')")) return [{ present: true }];
     if (text.includes("company_control.manager_admits(")) {
       expect(values).toHaveLength(1);
       expect([ids.membershipA, ids.membershipB]).toContain(values[0]);
@@ -329,6 +328,19 @@ describe("tenant-bound authentication sessions (mocked database evidence)", () =
         .map(({ values }: { values: unknown[] }) => values);
       expect(checkedMemberships).toEqual([[ids.membershipA], [ids.membershipA]]);
     } finally { await app.close(); }
+  });
+
+  it("does not mint a successor for a manager denied inside the issuance transaction", async () => {
+    database.companyMembership.findFirst.mockResolvedValue(membership());
+    const login = await loginUser({ email: "user@example.test", password: "correct-password",
+      companyMembershipId: ids.membershipA });
+    const saved = database.userRefreshSession.create.mock.calls[0][0].data;
+
+    resetDatabaseMocks(ids.membershipA);
+    database.companyMembership.findFirst.mockResolvedValue(membership());
+    database.userRefreshSession.findUnique.mockResolvedValue({ ...saved, user: { id: ids.user }, revokedAt: null });
+    await expect(refreshUserSession({ refreshToken: login.refreshToken })).rejects.toThrow("Delegated access is unavailable");
+    expect(database.userRefreshSession.create).not.toHaveBeenCalled();
   });
 
   it("refreshes only the exact stored eligible context and rotates atomically", async () => {
