@@ -19,7 +19,7 @@ jobs:
         with:
           fetch-depth: 0
           # Candidate-branch pushes run the gate against the pinned application commit.
-          ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/dashboard-session-pilot' && 'b907d34b317a027eaee82c87d7591aa536471884' || github.sha }}
+          ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/dashboard-session-pilot' && 'a84b1b2917dccfc4f235edf705ce57a9aee61e13' || github.sha }}
           persist-credentials: false
 
       - name: Check out prior manager-aware backend for rollback
@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/cargopilot-frontend
-          ref: b51ac585034aef21f79eea836ece25206e2f6fd6
+          ref: ac68f2c0b2a9ba555b0d5cc1ea683f00a08e69c5
           path: .release/dashboard
           persist-credentials: false
 
@@ -42,9 +42,12 @@ jobs:
           printf 'Backend revision: %s\n' "$(git rev-parse HEAD)"
           printf 'Dashboard revision: %s\n' "$(git -C .release/dashboard rev-parse HEAD)"
           printf 'Rollback revision: %s\n' "$(git -C .release/rollback rev-parse HEAD)"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/codex/dashboard-session-pilot ]; then
+            test "$(git rev-parse HEAD)" = a84b1b2917dccfc4f235edf705ce57a9aee61e13
+          fi
           git merge-base --is-ancestor eead6ce54878ac30d6c03b7cc1d3a5745747a6d9 HEAD
           test "$(git -C .release/rollback rev-parse HEAD)" = eead6ce54878ac30d6c03b7cc1d3a5745747a6d9
-          test "$(git -C .release/dashboard rev-parse HEAD)" = b51ac585034aef21f79eea836ece25206e2f6fd6
+          test "$(git -C .release/dashboard rev-parse HEAD)" = ac68f2c0b2a9ba555b0d5cc1ea683f00a08e69c5
 
       - name: Setup Node
         uses: actions/setup-node@v4
