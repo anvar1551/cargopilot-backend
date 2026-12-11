@@ -194,6 +194,7 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
       const login = await app.inject({ method: "POST", url: "/api/auth/login",
         payload: { email: " Alice@example.test ", password: "test-password", companyId: "company-b", roleCodes: ["super_admin"] } });
       expect(login.statusCode).toBe(200);
+      expect(login.headers["cache-control"]).toBe("no-store");
       const body = login.json();
       expect(body.user).toEqual(snapshot);
       expect(body.accessTokenExpiresInSec).toBeGreaterThan(0);
@@ -205,6 +206,7 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
       database.userRefreshSession.findUnique.mockResolvedValue({ ...saved, user: { id: "10000000-0000-4000-8000-000000000001" }, revokedAt: null });
       const refreshed = await app.inject({ method: "POST", url: "/api/auth/refresh", payload: { refreshToken: body.refreshToken } });
       expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.headers["cache-control"]).toBe("no-store");
       expect(refreshed.json().user).toEqual(snapshot);
       expect(refreshed.json().refreshToken).not.toBe(body.refreshToken);
       expect(database.userRefreshSession.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { revokedAt: expect.any(Date) } }));
@@ -237,11 +239,13 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
           headers: { "x-forwarded-for": `198.51.100.${i}`, "x-real-ip": `198.51.100.${i}` },
           payload: { email: `user${i}@example.test`, password: "wrong" } });
         expect(result.statusCode).toBe(i < 2 ? 401 : 429);
+        expect(result.headers["cache-control"]).toBe("no-store");
       }
       for (let i = 0; i < 3; i++) {
         const result = await app.inject({ method: "POST", url: "/api/auth/login", remoteAddress: `192.0.2.${i + 1}`,
           payload: { email: i % 2 ? " Alice@example.test " : "alice@example.test", password: "wrong" } });
         expect(result.statusCode).toBe(i < 2 ? 401 : 429);
+        expect(result.headers["cache-control"]).toBe("no-store");
       }
       expect(login).toHaveBeenCalledTimes(4);
     } finally { await app.close(); }
@@ -271,6 +275,7 @@ describe("Phase 0A identity routes (real services, mocked database)", () => {
         const result = await app.inject({ method: "POST", url: `/api/auth/${route}`,
           payload: { refreshToken: "synthetic-refresh-token" } });
         expect(result.statusCode).toBe(i === 2 ? 429 : route === "refresh" ? 401 : 200);
+        expect(result.headers["cache-control"]).toBe("no-store");
       }
       expect(service).toHaveBeenCalledTimes(2);
       expectNoDatabaseCalls();

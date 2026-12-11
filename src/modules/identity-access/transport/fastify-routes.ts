@@ -143,9 +143,11 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
   // Reject before parsing, validation, limiter storage or any enrollment service.
   fastify.post("/register", { onRequest: rejectRegistration }, rejectRegistration);
 
+  const authNoStore = async (_request: unknown, reply: FastifyReply) => { reply.header("Cache-Control", "no-store"); };
+
   fastify.post("/login", {
     bodyLimit: 16 * 1024,
-    onRequest: ipLimit("auth-login", loginLimit),
+    onRequest: [authNoStore, ipLimit("auth-login", loginLimit)],
     preHandler: loginRateLimit,
   }, async (request, reply) => {
     try {
@@ -165,7 +167,6 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
       return reply.send(result);
     } catch (err: any) {
       const message = String(err?.message || "");
-      reply.header("Cache-Control", "no-store");
       if (err instanceof MembershipSelectionRequiredError) {
         return reply.code(409).send({
           error: "Membership selection required",
@@ -188,7 +189,7 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
 
   fastify.post("/refresh", {
     bodyLimit: 16 * 1024,
-    onRequest: ipLimit("auth-refresh", refreshLimit),
+    onRequest: [authNoStore, ipLimit("auth-refresh", refreshLimit)],
     preHandler: refreshRateLimit,
   }, async (request, reply) => {
     try {
@@ -222,7 +223,7 @@ const usersFastifyRoutes: FastifyPluginAsync<IdentityAccessRouteOptions> = async
 
   fastify.post("/logout", {
     bodyLimit: 16 * 1024,
-    onRequest: ipLimit("auth-logout", readAuthLimit("AUTH_LOGOUT_RATE_LIMIT_MAX", 60)),
+    onRequest: [authNoStore, ipLimit("auth-logout", readAuthLimit("AUTH_LOGOUT_RATE_LIMIT_MAX", 60))],
   }, async (request, reply) => {
     try {
       const dto = logoutSchema.parse(request.body ?? {});
