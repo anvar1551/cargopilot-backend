@@ -6,9 +6,10 @@ jest.mock("../../src/config/prismaClient", () => ({
 import { createServer } from "http";
 import jwt from "jsonwebtoken";
 import { Server } from "socket.io";
-import { database as db, databaseCalls } from "./fixtures";
+import { database as db, databaseCalls, readMockRawQuery } from "./fixtures";
 import { clearIdentityAccessCacheForUser } from "../../src/modules/identity-access/access-control";
 import { initRealtimeHub, emitDriverOrderUpdate } from "../../src/modules/realtime-core/realtimeHub";
+import { DRIVER_PROFILES } from "../../src/modules/identity-access/application/driver-profiles";
 const WebSocket = require("ws");
 const secret = "synthetic-jwt-socket-only-32-characters";
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -28,6 +29,8 @@ const oldSecret = process.env.JWT_SECRET;
 let warnings: jest.SpyInstance;
 
 function record(c: typeof contexts[number]) {
+  const profile = "local-driver.v1";
+  const roleId = id(30);
   return {
     id: c.membershipId, userId, status: "active", companyId: c.companyId,
     tenantId: c.tenantId, tenantMembershipId: c.tenantMembershipId, branchId: null,
@@ -35,8 +38,16 @@ function record(c: typeof contexts[number]) {
     tenantMembership: { id: c.tenantMembershipId, userId, tenantId: c.tenantId, status: "active" },
     company: { id: c.companyId, tenantId: c.tenantId, isActive: true }, branch: null,
     user: { id: userId, name: "Synthetic Driver", email: "synthetic@example.test", warehouseId: null, customerEntityId: null },
-    scopes: [{ scopeType: "company", scopeRefId: c.companyId }],
-    roles: [{ role: { code: "driver", rolePermissions: [{ permission: { key: "drivers.telemetry" } }] } }],
+    scopes: [],
+    driverEligibility: {
+      enabled: true, userId, tenantId: c.tenantId, companyId: c.companyId,
+      tenantMembershipId: c.tenantMembershipId, driverType: "local", roleId, profileRevision: profile,
+      acceptedAction: { action: "grant", result: { companyMembershipId: c.membershipId, profileRevision: profile } },
+    },
+    roles: [{ role: {
+      id: roleId, code: profile, companyId: c.companyId, isOwnerRole: false, isSystem: false,
+      rolePermissions: DRIVER_PROFILES[profile].map(key => ({ permission: { key } })),
+    } }],
   };
 }
 function token(patch = {}, key = secret) {
@@ -84,15 +95,25 @@ beforeEach(() => {
   records = contexts.map(record); revoked = new Set(); clearIdentityAccessCacheForUser(userId);
   db.$transaction.mockReset().mockImplementation(async (work: any) => work(db));
   db.$executeRaw.mockReset().mockResolvedValue(0);
-  db.$queryRaw.mockReset().mockImplementation(async (sql: any) => {
-    const c = contexts.find(c => sql.values[0] === c.sid);
-    if (!c || ![c.id,c.tenantId,c.tenantMembershipId,c.companyMembershipId,c.companyId].every(v => sql.values.includes(v))) return [];
+  db.$queryRaw.mockReset().mockImplementation(async (...args: Parameters<typeof readMockRawQuery>) => {
+    const { text, values } = readMockRawQuery(...args);
+    if (text.includes("company_control.manager_admits(")) {
+      return [{ valid: records.some(r => r.id === values[0] && r.status === "active") }];
+    }
+    const c = contexts.find(c => values[0] === c.sid);
+    if (!c || ![c.id,c.tenantId,c.tenantMembershipId,c.companyMembershipId,c.companyId].every(v => values.includes(v))) return [];
     return [{ id: c.sid, userId, tenantId: c.tenantId, tenantMembershipId: c.tenantMembershipId,
       companyMembershipId: c.companyMembershipId, rotationDepth: 0, replacementDepth: null,
       replacedBySessionId: null, revokedAt: revoked.has(c.sid) ? new Date() : null,
       expiresAt: new Date(Date.now()+60000), hop: 0 }];
   });
-  db.companyMembership.findFirst.mockReset().mockImplementation(async (args: any) => records.find(r => r.id === args.where.id && r.userId === args.where.userId) ?? null);
+  db.companyMembership.findFirst.mockReset().mockImplementation(async ({ where }: {
+    where: { id: string; userId?: string; tenantId?: string; companyId?: string; status?: string };
+  }) => records.find(r => r.id === where.id &&
+    (where.userId === undefined || r.userId === where.userId) &&
+    (where.tenantId === undefined || r.tenantId === where.tenantId) &&
+    (where.companyId === undefined || r.companyId === where.companyId) &&
+    (where.status === undefined || r.status === where.status)) ?? null);
   db.companyMembership.findUnique.mockReset().mockResolvedValue(records[0]);
   db.order.findUnique.mockReset().mockResolvedValue({ id: orderId, tenantId: contexts[0].tenantId, ownerOrgId: contexts[0].companyId, assignedDriverId: userId });
 });
@@ -150,6 +171,28 @@ it.each(["session", "membership", "permission"])("existing socket loses protecte
   await emitDriverOrderUpdate(userId, event());
   await until(() => a.ws.readyState === WebSocket.CLOSED);
   expect(deliveries(a)).toHaveLength(0);
+});
+it("denies a foreign browser origin before either Engine.IO handshake", async () => {
+  const origin = "https://foreign.example.invalid";
+  const polling = await request("/socket.io/?EIO=4&transport=polling", { headers: { origin } });
+  expect(polling.status).toBe(403);
+  expect(polling.headers.get("access-control-allow-credentials")).toBeNull();
+
+  const upgrade = await new Promise<number | undefined>((resolve, reject) => {
+    const ws = new WebSocket(base.replace("http:", "ws:") + "/socket.io/?EIO=4&transport=websocket", {
+      origin, handshakeTimeout: 2000,
+    });
+    ws.once("error", reject);
+    ws.once("open", () => { ws.terminate(); reject(Error("Foreign WebSocket upgrade accepted")); });
+    ws.once("unexpected-response", (_request: unknown, response: import("http").IncomingMessage) => {
+      response.resume();
+      resolve(response.statusCode);
+      ws.terminate();
+    });
+  });
+  // Engine.IO sends 400 when it rejects an HTTP Upgrade.
+  expect(upgrade).toBe(400);
+  expect(db.$queryRaw).not.toHaveBeenCalled();
 });
 it("real polling supports authorized handshake and closes the owned transport", async () => {
   const open = await request("/socket.io/?EIO=4&transport=polling");
