@@ -1,3 +1,4 @@
+import { permitsBrowserOrigin } from "../../shared/http/browser-cors";
 import { requireAcceptedDriver } from "../identity-access/application/driver-eligibility";
 import type { Server as HttpServer } from "http";
 import jwt from "jsonwebtoken";
@@ -134,19 +135,6 @@ function deriveProfileType(args: {
   return "manager";
 }
 
-function toAllowedOriginMatcher(origins: string[]) {
-  const cleaned = origins
-    .map((value) => String(value || "").trim())
-    .filter(Boolean);
-
-  return (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-    if (!origin) return callback(null, true);
-    if (cleaned.length === 0) return callback(null, true);
-    if (cleaned.includes(origin)) return callback(null, true);
-    return callback(new Error("Origin not allowed by Socket.IO CORS"));
-  };
-}
-
 function parseSocketToken(socket: Socket) {
   const fromAuth = String((socket.handshake.auth as any)?.token ?? "").trim();
   if (fromAuth) return fromAuth;
@@ -281,12 +269,15 @@ async function resolveOrderRecipientContext(args: {
 export function initRealtimeHub(server: HttpServer, corsOrigins: string[]) {
   if (io) return io;
 
+  const allowed = new Set(corsOrigins);
   io = new Server(server, {
     cors: {
-      origin: toAllowedOriginMatcher(corsOrigins),
+      origin: (origin, callback) => callback(null, origin !== undefined && permitsBrowserOrigin(allowed, origin)),
       credentials: true,
       methods: ["GET", "POST"],
     },
+    // Engine admission also covers WebSocket handshakes, which do not run a CORS preflight.
+    allowRequest: (request, callback) => callback(null, permitsBrowserOrigin(allowed, request.headers.origin)),
     transports: ["websocket", "polling"],
   });
 

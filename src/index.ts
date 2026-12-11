@@ -4,7 +4,7 @@ import deliveryZoneRoutes from "./modules/delivery-zones/routes";
 import warehouseConnectionRoutes,{routePreviewRoutes} from "./modules/warehouse-connections/routes";
 import "dotenv/config";
 import Fastify from "fastify";
-import fastifyCors from "@fastify/cors";
+import { registerBrowserCors } from "./shared/http/browser-cors";
 import {
   serializerCompiler,
   validatorCompiler,
@@ -58,35 +58,7 @@ async function start() {
   fastify.setSerializerCompiler(serializerCompiler);
 
   const allowedOrigins = env.allowedOrigins;
-  const allowedOriginSet = new Set(allowedOrigins);
-
-  await fastify.register(fastifyCors, {
-    origin: (origin, callback) => {
-      if (!origin) {
-        callback(null, false);
-        return;
-      }
-      if (allowedOriginSet.size === 0 || allowedOriginSet.has(origin)) {
-        callback(null, origin);
-        return;
-      }
-      callback(null, false);
-    },
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: [
-      "Authorization",
-      "Content-Type",
-      "Accept",
-      "Origin",
-      "X-Requested-With",
-      "Last-Event-ID",
-      "Cache-Control",
-      "Pragma",
-    ],
-    maxAge: env.CORS_MAX_AGE_SECONDS,
-    strictPreflight: true,
-  });
+  await registerBrowserCors(fastify, allowedOrigins, env.CORS_MAX_AGE_SECONDS);
 
   // First native Fastify route: readiness check without Express bridge.
   fastify.get("/api/health", async (_request, reply) => {
