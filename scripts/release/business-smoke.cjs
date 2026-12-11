@@ -51,8 +51,32 @@ async function api() {
   console.log('Business sign-in, API read, and logout passed.');
 }
 
+const foreign = 'https://unapproved.example.invalid';
+
+function noCors(response) {
+  assert.equal(response.headers.get('access-control-allow-origin'), null);
+  assert.equal(response.headers.get('access-control-allow-credentials'), null);
+}
+
+async function cors() {
+  const base = process.env.CP_RELEASE_API;
+  assert.equal((await request(base, '/api/health')).status, 200);
+  for (const origin of [foreign, 'null']) {
+    const actual = await request(base, '/api/health', { headers: { origin, cookie: 'synthetic=1' } });
+    assert.equal(actual.status, 403);
+    noCors(actual);
+    const preflight = await request(base, '/api/auth/login', {
+      method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'POST' },
+    });
+    assert.equal(preflight.status, 403);
+    noCors(preflight);
+  }
+  console.log('Production API CORS rejected foreign and opaque origins with an unset allowlist.');
+}
+
 async function dashboard() {
   const base = process.env.WEB_SESSION_ORIGIN;
+  assert.equal((await request(base, '/api/health')).status, 401, 'Nginx must route API requests through Next.js');
   const session = await request(base, '/api/auth/session');
   assert.equal(session.status, 200);
   const initialCookie = session.headers.get('set-cookie').split(';')[0];
@@ -70,12 +94,18 @@ async function dashboard() {
   const context = JSON.stringify([u.id ?? u.userId, u.tenantId, u.tenantMembershipId, u.companyId, u.companyMembershipId]);
   const headers = { origin: base, cookie, 'x-csrf-token': signedIn.csrf, 'x-session-context': context };
   assert.equal((await request(base, '/api/auth/me', { headers })).status, 200);
+  const foreignRead = await request(base, '/api/auth/me', { headers: { ...headers, origin: foreign } });
+  assert.equal(foreignRead.status, 403);
+  noCors(foreignRead);
+  const foreignLogout = await post(base, '/api/auth/logout', {}, { ...headers, origin: foreign });
+  assert.equal(foreignLogout.status, 403);
+  noCors(foreignLogout);
   assert.equal((await post(base, '/api/auth/logout', {}, headers)).status, 200);
   assert.equal((await request(base, '/api/auth/me', { headers })).status, 401);
-  console.log('Dashboard cookie sign-in, business read, and logout passed.');
+  console.log('Dashboard HTTPS sign-in, protected read, CORS denial and logout passed through Nginx.');
 }
 
-const task = process.argv[2] === 'seed' ? seed : process.argv[2] === 'dashboard' ? dashboard : api;
+const task = { seed, dashboard, cors }[process.argv[2]] ?? api;
 task().catch(error => {
   if (process.argv[2] === "seed" && error.code === "P0001") console.error(String(error.where).split(" line ")[0]);
   console.error(error instanceof assert.AssertionError ? error.message : `Business smoke failed (${error.code ?? error.name})`);

@@ -22,10 +22,10 @@ jobs:
           ref: ${{ github.event_name == 'push' && github.ref == 'refs/heads/codex/dashboard-session-pilot' && '4a4944fbc88016a0a69ef846143ad341371761fd' || github.sha }}
           persist-credentials: false
 
-      - name: Check out prior manager-aware backend for rollback
+      - name: Check out patched backend rollback
         uses: actions/checkout@v4
         with:
-          ref: eead6ce54878ac30d6c03b7cc1d3a5745747a6d9
+          ref: 4d9e0051577268f13db0053c143a53fcbfb89737
           path: .release/rollback
           persist-credentials: false
 
@@ -44,9 +44,11 @@ jobs:
           printf 'Rollback revision: %s\n' "$(git -C .release/rollback rev-parse HEAD)"
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/codex/dashboard-session-pilot ]; then
             test "$(git rev-parse HEAD)" = 4a4944fbc88016a0a69ef846143ad341371761fd
+            git diff --exit-code HEAD "$(git -C .release/rollback rev-parse HEAD)" -- prisma db
           fi
           git merge-base --is-ancestor eead6ce54878ac30d6c03b7cc1d3a5745747a6d9 HEAD
-          test "$(git -C .release/rollback rev-parse HEAD)" = eead6ce54878ac30d6c03b7cc1d3a5745747a6d9
+          git merge-base --is-ancestor eead6ce54878ac30d6c03b7cc1d3a5745747a6d9 "$(git -C .release/rollback rev-parse HEAD)"
+          test "$(git -C .release/rollback rev-parse HEAD)" = 4d9e0051577268f13db0053c143a53fcbfb89737
           test "$(git -C .release/dashboard rev-parse HEAD)" = 6ec5b89eb24ea3356952431467826d9b5ebdf0b3
 
       - name: Setup Node
@@ -59,5 +61,16 @@ jobs:
           npm ci
           npm ci --prefix .release/dashboard
 
-      - name: Verify clean database, API startup, sign-in and rollback
-        run: bash scripts/release/verify-manager-release.sh .release/dashboard .release/rollback
+      - name: Audit rollback production dependencies
+        run: npm audit --prefix .release/rollback --omit=dev --audit-level=high
+
+      - name: Verify the migrated schema and HTTPS sign-in before and after rollback
+        run: |
+          proxy=$(mktemp -d)
+          (cd "$proxy"; apt-get download nginx; dpkg-deb -x nginx_*.deb .)
+          export NGINX="$proxy/usr/sbin/nginx"
+          # The harness belongs to this workflow revision. The application checkout stays pinned.
+          for file in verify-manager-release.sh business-smoke.cjs; do
+            git show "$GITHUB_SHA:scripts/release/$file" > "scripts/release/$file"
+          done
+          bash scripts/release/verify-manager-release.sh .release/dashboard .release/rollback

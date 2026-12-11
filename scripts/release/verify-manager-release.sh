@@ -15,11 +15,21 @@ api="$run-api"
 candidate_image="$run-candidate"
 rollback_image="$run-rollback"
 web_pid=
+nginx_pid=
+
+stop_dashboard() {
+  if [ -n "$web_pid" ]; then
+    kill "$web_pid" 2>/dev/null || true
+    wait "$web_pid" 2>/dev/null || true
+    web_pid=
+  fi
+}
 
 cleanup() {
   local status=$? resource actual
   trap - EXIT
-  if [ -n "$web_pid" ]; then kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true; fi
+  stop_dashboard
+  if [ -n "$nginx_pid" ]; then kill "$nginx_pid" 2>/dev/null || true; wait "$nginx_pid" 2>/dev/null || true; fi
   if [ "$status" -ne 0 ]; then
     "$docker" logs "$api" > "$out/api-failure.log" 2>&1 </dev/null || true
     "$docker" logs "$db" > "$out/postgres-failure.log" 2>&1 </dev/null || true
@@ -34,7 +44,7 @@ cleanup() {
     actual=$("$docker" image inspect --format '{{index .Config.Labels "cargopilot.disposable"}}' "$resource" 2>/dev/null </dev/null || true)
     if [ "$actual" = "$run" ]; then "$docker" image rm "$resource" </dev/null >/dev/null || status=1; fi
   done
-  rm -f -- "$out/api.env" "$out/postgres.env"
+  rm -f -- "$out/api.env" "$out/postgres.env" "$out/proxy.key"
   if [ "$status" -ne 0 ]; then
     printf 'Release verification failed at %s. Private logs: %s\n' "$stage" "$out" >&2
   else
@@ -136,7 +146,7 @@ echo 'Missing SQL and each missing EXECUTE grant failed the gate.'
 
 stage='build release and rollback images'
 "$docker" build --label "$label" --tag "$candidate_image" "$root" </dev/null > "$out/backend-build.log" 2>&1
-"$docker" build --label "$label" --tag "$rollback_image" -f "$root/Dockerfile" "$rollback" </dev/null > "$out/rollback-build.log" 2>&1
+"$docker" build --label "$label" --tag "$rollback_image" "$rollback" </dev/null > "$out/rollback-build.log" 2>&1
 stage='build pinned dashboard'
 (cd "$dashboard"; NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_PAYMENTS_ENABLED=false \
   npm run build -- --webpack </dev/null) > "$out/dashboard-build.log" 2>&1
@@ -173,12 +183,17 @@ start_api() {
     return 1
   fi
 }
+reject_startup_migrations() {
+  local image=$1
+  if "$docker" run --rm --label "$label" --env-file "$out/api.env" --network "$run" -e RUN_PRISMA_MIGRATIONS=true "$image" </dev/null > "$out/legacy-option.log" 2>&1; then
+    echo 'The API accepted the obsolete startup migration switch' >&2
+    exit 1
+  fi
+  grep -q 'Run migrations separately' "$out/legacy-option.log"
+}
+
 stage='API startup and dashboard sign-in'
-if "$docker" run --rm --label "$label" --env-file "$out/api.env" --network "$run"   -e RUN_PRISMA_MIGRATIONS=true "$candidate_image" </dev/null > "$out/legacy-option.log" 2>&1; then
-  echo 'The API accepted the obsolete startup migration switch' >&2
-  exit 1
-fi
-grep -q 'Run migrations separately' "$out/legacy-option.log"
+reject_startup_migrations "$candidate_image"
 start_api "$candidate_image"
 test "$(ledger)" = "$before"
 node scripts/release/business-smoke.cjs
@@ -189,23 +204,63 @@ deny_without_admission() {
 }
 deny_without_admission
 
-web_port=$(node -e 'const s=require("node:net").createServer();s.listen(0,"127.0.0.1",()=>{process.stdout.write(String(s.address().port));s.close()})')
-export WEB_SESSION_ORIGIN="http://localhost:$web_port"
-export WEB_BACKEND_URL="$CP_RELEASE_API"
+reserve_ports() {
+  node -e 'const net=require("node:net"); const servers=[net.createServer(),net.createServer()];
+    Promise.all(servers.map(s=>new Promise(r=>s.listen(0,"127.0.0.1",r)))).then(()=>{
+      console.log(servers.map(s=>s.address().port).join(" ")); servers.forEach(s=>s.close());
+    });'
+}
+
+stage='Nginx HTTPS and pinned dashboard against candidate'
+read -r web_port proxy_port < <(reserve_ports)
+export WEB_SESSION_ORIGIN="https://localhost:$proxy_port"
 export WEB_SESSION_REDIS_URL="redis://127.0.0.1:$redis_port/3"
-(cd "$dashboard"; exec node node_modules/next/dist/bin/next start -H 127.0.0.1 -p "$web_port") \
-  </dev/null > "$out/dashboard-start.log" 2>&1 &
-web_pid=$!
-wait_http "http://127.0.0.1:$web_port/login"
-node scripts/release/business-smoke.cjs dashboard
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost'   -keyout "$out/proxy.key" -out "$out/proxy.pem" > "$out/tls.log" 2>&1
+sed "s/127[.]0[.]0[.]1:3000/127.0.0.1:$web_port/g" "$dashboard/docs/nginx-dashboard.locations.conf" > "$out/dashboard.locations.conf"
+cat > "$out/proxy.conf" <<CONFIG
+pid $out/nginx.pid;
+error_log $out/nginx-error.log;
+events {}
+http {
+    client_body_temp_path $out/client_body;
+    proxy_temp_path $out/proxy_temp;
+    fastcgi_temp_path $out/fastcgi_temp;
+    uwsgi_temp_path $out/uwsgi_temp;
+    scgi_temp_path $out/scgi_temp;
+    access_log off;
+    server {
+        listen 127.0.0.1:$proxy_port ssl;
+        server_name localhost;
+        ssl_certificate $out/proxy.pem;
+        ssl_certificate_key $out/proxy.key;
+        include $out/dashboard.locations.conf;
+    }
+}
+CONFIG
+"${NGINX:-nginx}" -p "$out" -c "$out/proxy.conf" -g 'daemon off;' </dev/null > "$out/nginx.log" 2>&1 &
+nginx_pid=$!
+
+dashboard_through_proxy() {
+  export WEB_BACKEND_URL="$CP_RELEASE_API"
+  (cd "$dashboard"; exec node node_modules/next/dist/bin/next start -H 127.0.0.1 -p "$web_port") </dev/null > "$out/dashboard-start.log" 2>&1 &
+  web_pid=$!
+  wait_http "http://127.0.0.1:$web_port/login"
+  NODE_EXTRA_CA_CERTS="$out/proxy.pem" node scripts/release/business-smoke.cjs dashboard
+  stop_dashboard
+}
+
+node scripts/release/business-smoke.cjs cors
+dashboard_through_proxy
 
 stage='rollback startup on the migrated schema'
 "$docker" logs "$api" </dev/null > "$out/api-candidate.log" 2>&1
 "$docker" rm -fv "$api" </dev/null >/dev/null
-# The pinned prior candidate still has its legacy migration switch.
-start_api "$rollback_image" -e RUN_PRISMA_MIGRATIONS=false
+reject_startup_migrations "$rollback_image"
+start_api "$rollback_image"
 node scripts/release/business-smoke.cjs
 deny_without_admission
+node scripts/release/business-smoke.cjs cors
+dashboard_through_proxy
 test "$(ledger)" = "$before"
 check
 echo 'Both API starts used the restricted connection and left the migration ledger unchanged.'
